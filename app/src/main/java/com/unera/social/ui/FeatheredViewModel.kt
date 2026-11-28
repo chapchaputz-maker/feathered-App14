@@ -386,7 +386,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             }
             startMessagingServices()
             launchSafe {
-                FcmTokenManager.registerFcmTokenWithBackend(savedUser.id.toString())
+                FcmTokenManager.registerFcmTokenWithBackend(
+                    context = context,
+                    currentUserId = savedUser.id.toString(),
+                    authToken = savedToken
+                )
             }
             // Refresh fresh profile from /api/auth/user/me or /api/users?id=<id> in background
             viewModelScope.launch {
@@ -6421,7 +6425,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             refreshNotifications()
             startNotificationsPolling()
             launchSafe {
-                FcmTokenManager.registerFcmTokenWithBackend(liveUser.id.toString())
+                FcmTokenManager.registerFcmTokenWithBackend(
+                    context = context,
+                    currentUserId = liveUser.id.toString(),
+                    authToken = authResult.token
+                )
             }
             Pair(true, null)
         } else {
@@ -6484,7 +6492,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             refreshNotifications()
             startNotificationsPolling()
             launchSafe {
-                FcmTokenManager.registerFcmTokenWithBackend(liveUser.id.toString())
+                FcmTokenManager.registerFcmTokenWithBackend(
+                    context = context,
+                    currentUserId = liveUser.id.toString(),
+                    authToken = authResult.token
+                )
             }
             Pair(true, null)
         } else {

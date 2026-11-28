@@ -35,6 +35,7 @@ class FeatheredFirebaseMessagingService : FirebaseMessagingService() {
 
         if (storedUserId > 0L) {
             FcmTokenManager.registerFcmTokenInBackground(
+                context = applicationContext,
                 currentUserId = storedUserId.toString(),
                 tokenOverride = token
             )
