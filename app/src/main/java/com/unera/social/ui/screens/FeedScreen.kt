@@ -797,7 +797,8 @@ fun FeedScreen(
                             shareSheetPost = currentPost
                         } ?: run { shareSheetPost = currentPost }
                     },
-                    onSave = { onSavePost(currentPost.id) }
+                    onSave = { onSavePost(currentPost.id) },
+                    onReportPost = { postId, reason -> onReportPost?.invoke(postId, reason) }
                 )
             }
         }
@@ -2166,7 +2167,7 @@ fun WebPostCard(
                         (post.mediaMeta.firstOrNull()?.type == "video" && PostsApiService.isValidVideoUrl(post.mediaMeta.firstOrNull()?.resolution720 ?: post.mediaMeta.firstOrNull()?.original)) ||
                         (post.getDefaultPlayableVideoUrl().isNotBlank() && PostsApiService.isValidVideoUrl(post.getDefaultPlayableVideoUrl()))
 
-                if (post.product == null && post.event == null && (post.story == null && post.postType != "story") && !hasBackground) {
+                if (post.product == null && post.event == null && post.song == null && (post.story == null && post.postType != "story") && !hasBackground) {
                     if (isPostVideo) {
                         Spacer(modifier = Modifier.height(6.dp))
                         FeedVideoPostThumbnail(
@@ -2409,7 +2410,7 @@ fun WebPostCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(AppColors.bgInput)
+                                .background(commentBubbleBackgroundColor())
                                 .clickable(onClick = onComment)
                                 .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
@@ -3058,6 +3059,7 @@ fun PostCard(
     onPushMore: ((Post) -> Unit)? = null,
     pushedPosts: Map<Long, Boolean> = emptyMap(),
     onReact: ((String) -> Unit)? = null,
+    onOpenReactions: () -> Unit = {},
     onAuthorClick: ((User) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -3074,7 +3076,7 @@ fun PostCard(
         onUserClick = onUserClick,
         onAuthorClick = onAuthorClick,
         onOpenGallery = { list, idx -> onOpenGallery?.invoke(list, idx) },
-        onOpenReactions = {},
+        onOpenReactions = onOpenReactions,
         onOpenProduct = { onOpenProduct?.invoke(it) },
         onOpenEvent = { onOpenEvent?.invoke(it) },
         onOpenGroup = { onOpenGroup?.invoke(it) },

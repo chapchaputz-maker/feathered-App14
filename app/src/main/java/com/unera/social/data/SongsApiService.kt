@@ -297,7 +297,12 @@ object SongsApiService {
             String.format(Locale.US, "%d:%02d", durationSec / 60, durationSec % 60)
         }
 
-        val uploaderId = obj.optLong("uploader_id", obj.optLong("uploaderId", 0L))
+        val uploaderId = listOf(
+            obj.optLong("uploader_id", 0L),
+            obj.optLong("uploaderId", 0L),
+            obj.optLong("user_id", 0L),
+            obj.optLong("userId", 0L)
+        ).firstOrNull { it > 0L } ?: 0L
         val uploadDate = obj.optString("created_at").takeIf { it.isNotBlank() && it != "null" }
             ?: obj.optString("uploadDate", "")
         val genre = obj.optString("genre").takeIf { it.isNotBlank() && it != "null" } ?: "Afrobeats"

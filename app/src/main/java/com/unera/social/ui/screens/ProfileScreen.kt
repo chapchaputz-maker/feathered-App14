@@ -42,10 +42,13 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import com.unera.social.data.PostsApiService
+import com.unera.social.data.SongsApiService
 import com.unera.social.model.*
 import com.unera.social.ui.components.InstagramVideoCard
 import com.unera.social.ui.components.GalleryViewerDialog
 import com.unera.social.ui.components.AdminBackgroundStudioCard
+import com.unera.social.ui.components.ReactionsSheetDialog
+import com.unera.social.ui.components.ShareBottomSheetDialog
 import com.unera.social.ui.navigation.DestinationType
 import com.unera.social.ui.navigation.LocalSmartNavigationController
 import com.unera.social.ui.theme.*
@@ -81,14 +84,25 @@ fun ProfileScreen(
     allReels: List<Reel> = emptyList(),
     allStories: List<Story> = emptyList(),
     allProducts: List<Product> = emptyList(),
+    allSongs: List<Song> = emptyList(),
+    currentAudioTrack: AudioTrack? = null,
+    isPlayingAudio: Boolean = false,
+    likedTrackKeys: Set<String> = emptySet(),
+    trackPlays: Map<String, Long> = emptyMap(),
+    onPlaySong: ((Song) -> Unit)? = null,
+    onToggleLikeSong: ((String) -> Unit)? = null,
+    onDeleteSong: ((String) -> Unit)? = null,
     isGuest: Boolean = false,
     onRequestAuth: () -> Unit = {},
     onLikePost: (Long) -> Unit = {},
     onReactPost: ((Long, String) -> Unit)? = null,
+    onReactPostItem: ((Post, String) -> Unit)? = null,
     onCommentPost: (Post) -> Unit = {},
     onSavePost: (Long) -> Unit = {},
     onSharePost: (Long) -> Unit = {},
+    onSharePostItem: ((Post) -> Unit)? = null,
     onOpenProduct: (Product) -> Unit = {},
+    onDeleteProduct: ((Long) -> Unit)? = null,
     onUpdateUserDetails: (bio: String, work: String, education: String, location: String, website: String) -> Unit = { _, _, _, _, _ -> },
     onUpdateCoverImage: ((Uri) -> Unit)? = null,
     onFollowUser: (Long) -> Unit = {},
@@ -101,6 +115,7 @@ fun ProfileScreen(
     onToggleModeratorRole: (Long) -> Unit = {},
     onDeletePost: ((Long) -> Unit)? = null,
     onEditPost: ((Long, String) -> Unit)? = null,
+    onReportPost: ((Long, String) -> Unit)? = null,
     onPushMore: ((Post) -> Unit)? = null,
     pushedPosts: Map<Long, Boolean> = emptyMap(),
     onOpenVideo: ((Post) -> Unit)? = null,
@@ -119,7 +134,13 @@ fun ProfileScreen(
         }
     }
 
-    var selectedTab by remember(initialTab, user.id) { mutableStateOf(initialTab) }
+    val normalizedInitialTab = remember(initialTab) {
+        if (initialTab.equals("Shop", ignoreCase = true)) "Market" else initialTab
+    }
+    var selectedTab by remember(normalizedInitialTab, user.id) { mutableStateOf(normalizedInitialTab) }
+    LaunchedEffect(normalizedInitialTab, user.id) {
+        selectedTab = normalizedInitialTab
+    }
     var showEditProfileModal by remember { mutableStateOf(false) }
     var showAnalyticsDashboard by remember { mutableStateOf(false) }
     var showModActionsMenu by remember { mutableStateOf(false) }
@@ -129,6 +150,8 @@ fun ProfileScreen(
     var lightboxImage by remember { mutableStateOf<String?>(null) }
     var galleryState by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
     var activePostForGallery by remember { mutableStateOf<Post?>(null) }
+    var reactionsSheetPost by remember { mutableStateOf<Post?>(null) }
+    var shareSheetPost by remember { mutableStateOf<Post?>(null) }
 
     val clipboardManager = LocalClipboardManager.current
     val navController = LocalSmartNavigationController.current
@@ -142,8 +165,55 @@ fun ProfileScreen(
     val userReels = remember(allReels, user.id) {
         allReels.filter { it.author.id == user.id }
     }
-    val userProducts = remember(allProducts, user.id) {
-        allProducts.filter { it.seller.id == user.id }
+    val userProducts = remember(allProducts, userPosts, user.id) {
+        val fromMarketplace = allProducts.filter { it.seller.id == user.id }
+        val fromPosts = userPosts.filter { it.author.id == user.id }.mapNotNull { it.product }
+        (fromMarketplace + fromPosts).distinctBy { it.id }
+    }
+    val userMarketPosts = remember(allProducts, userPosts, user.id) {
+        val fromPosts = userPosts.filter { post ->
+            post.product != null || post.postType == "product" || post.postType == "marketplace"
+        }.map { post ->
+            val liveProd = post.product?.let { p -> allProducts.find { it.id == p.id } ?: p }
+            if (liveProd != null) post.copy(product = liveProd) else post
+        }
+        val existingProductIds = fromPosts.mapNotNull { it.product?.id ?: it.id }.toSet()
+        val fromMarketplace = allProducts
+            .filter { it.seller.id == user.id && it.id !in existingProductIds }
+            .map { it.toPost() }
+        fromPosts + fromMarketplace
+    }
+    val userSongs = remember(allSongs, user.id) {
+        allSongs.filter { it.uploaderId == user.id }
+    }
+    val userMusicPosts = remember(allSongs, userPosts, user.id, likedTrackKeys) {
+        val fromPosts = userPosts.filter { post ->
+            post.song != null || post.postType == "music" || post.postType == "song"
+        }.map { post ->
+            val rawSong = post.song
+            val matchedSong = if (rawSong != null) {
+                allSongs.find { it.id == rawSong.id } ?: rawSong
+            } else {
+                allSongs.find { it.id == post.id.toString() }
+            }
+            val songObj = matchedSong ?: rawSong
+            val isLikedTrack = songObj != null && ("music:${songObj.id}" in likedTrackKeys)
+            post.copy(
+                song = songObj,
+                isLiked = post.isLiked || isLikedTrack,
+                myReaction = post.myReaction ?: if (isLikedTrack) "like" else null
+            )
+        }
+        val existingSongIds = fromPosts.mapNotNull { it.song?.id }.toSet()
+        val fromSongs = userSongs
+            .filter { it.id !in existingSongIds }
+            .map { song ->
+                song.toPost(
+                    author = user,
+                    isLiked = "music:${song.id}" in likedTrackKeys
+                )
+            }
+        fromPosts + fromSongs
     }
     val userVideoPosts = remember(userPosts, userReels) {
         val fromPosts = userPosts.filter { post ->
@@ -171,12 +241,8 @@ fun ProfileScreen(
         }.filter { reelPost -> fromPosts.none { it.id == reelPost.id } }
         fromPosts + fromReels
     }
-    val availableTabs = remember(userProducts) {
-        if (userProducts.isNotEmpty()) {
-            listOf("Posts", "Videos", "Photos", "Shop", "About", "Followers")
-        } else {
-            listOf("Posts", "Videos", "Photos", "About", "Followers")
-        }
+    val availableTabs = remember {
+        listOf("Posts", "Videos", "Music", "Market", "Photos", "About", "Followers")
     }
     val isFollowing = user.isFollowing
 
@@ -933,7 +999,7 @@ fun ProfileScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Horizontal Navigation Tabs (Posts, Videos, Photos, Shop, About, Followers)
+                    // Horizontal Navigation Tabs (Posts, Videos, Music, Market, Photos, About, Followers)
                     ScrollableTabRow(
                         selectedTabIndex = availableTabs.indexOf(selectedTab).coerceAtLeast(0),
                         containerColor = AppColors.bgCard,
@@ -985,11 +1051,17 @@ fun ProfileScreen(
                                     if (isGuest) onRequestAuth() else onFollowUser(user.id)
                                 },
                                 onLike = {
-                                    if (isGuest) onRequestAuth() else onLikePost(post.id)
+                                    if (isGuest) onRequestAuth()
+                                    else onReactPostItem?.invoke(post, "like") ?: onLikePost(post.id)
                                 },
                                 onReact = { reaction ->
                                     if (isGuest) onRequestAuth()
-                                    else onReactPost?.invoke(post.id, reaction) ?: onLikePost(post.id)
+                                    else onReactPostItem?.invoke(post, reaction)
+                                        ?: onReactPost?.invoke(post.id, reaction)
+                                        ?: onLikePost(post.id)
+                                },
+                                onOpenReactions = {
+                                    if (isGuest) onRequestAuth() else reactionsSheetPost = post
                                 },
                                 onComment = {
                                     if (isGuest) onRequestAuth() else onCommentPost(post)
@@ -1000,8 +1072,8 @@ fun ProfileScreen(
                                 onShare = {
                                     if (isGuest) onRequestAuth()
                                     else navController?.launchInteractiveTransition(DestinationType.OTHER) {
-                                        onSharePost(post.id)
-                                    } ?: onSharePost(post.id)
+                                        shareSheetPost = post
+                                    } ?: run { shareSheetPost = post }
                                 },
                                 onOpenVideo = { postToOpen ->
                                     onOpenVideo?.invoke(postToOpen)
@@ -1018,8 +1090,10 @@ fun ProfileScreen(
                                     }
                                 },
                                 onOpenProduct = onOpenProduct,
+                                onPlayMusic = { song -> onPlaySong?.invoke(song) },
                                 onDeletePost = onDeletePost,
                                 onEditPost = onEditPost,
+                                onReportPost = onReportPost,
                                 onUserClick = {
                                     onProfileClick(post.author)
                                 }
@@ -1048,11 +1122,17 @@ fun ProfileScreen(
                                     if (isGuest) onRequestAuth() else onFollowUser(user.id)
                                 },
                                 onLike = {
-                                    if (isGuest) onRequestAuth() else onLikePost(post.id)
+                                    if (isGuest) onRequestAuth()
+                                    else onReactPostItem?.invoke(post, "like") ?: onLikePost(post.id)
                                 },
                                 onReact = { reaction ->
                                     if (isGuest) onRequestAuth()
-                                    else onReactPost?.invoke(post.id, reaction) ?: onLikePost(post.id)
+                                    else onReactPostItem?.invoke(post, reaction)
+                                        ?: onReactPost?.invoke(post.id, reaction)
+                                        ?: onLikePost(post.id)
+                                },
+                                onOpenReactions = {
+                                    if (isGuest) onRequestAuth() else reactionsSheetPost = post
                                 },
                                 onComment = {
                                     if (isGuest) onRequestAuth() else onCommentPost(post)
@@ -1063,8 +1143,8 @@ fun ProfileScreen(
                                 onShare = {
                                     if (isGuest) onRequestAuth()
                                     else navController?.launchInteractiveTransition(DestinationType.OTHER) {
-                                        onSharePost(post.id)
-                                    } ?: onSharePost(post.id)
+                                        shareSheetPost = post
+                                    } ?: run { shareSheetPost = post }
                                 },
                                 onOpenVideo = { postToOpen ->
                                     onOpenVideo?.invoke(postToOpen)
@@ -1081,8 +1161,10 @@ fun ProfileScreen(
                                     }
                                 },
                                 onOpenProduct = onOpenProduct,
+                                onPlayMusic = { song -> onPlaySong?.invoke(song) },
                                 onDeletePost = onDeletePost,
                                 onEditPost = onEditPost,
+                                onReportPost = onReportPost,
                                 onUserClick = {
                                     onProfileClick(post.author)
                                 }
@@ -1092,84 +1174,147 @@ fun ProfileScreen(
                     }
                 }
 
-                "Shop" -> {
-                    if (userProducts.isEmpty()) {
+                "Music" -> {
+                    if (userMusicPosts.isEmpty()) {
                         item {
                             EmptyStateView(
-                                icon = Icons.Filled.ShoppingBag,
+                                icon = Icons.Filled.MusicNote,
+                                title = "No music yet",
+                                subtitle = if (isMe) {
+                                    "Publish tracks in F-Music and they will appear here on your profile!"
+                                } else {
+                                    "${user.name} hasn't posted any music yet."
+                                }
+                            )
+                        }
+                    } else {
+                        items(userMusicPosts, key = { "profile_music_post_${it.song?.id ?: it.id}" }) { post ->
+                            PostCard(
+                                post = post,
+                                currentUser = currentUser,
+                                isFollowing = isFollowing,
+                                onFollowToggle = {
+                                    if (isGuest) onRequestAuth() else onFollowUser(user.id)
+                                },
+                                onLike = {
+                                    if (isGuest) onRequestAuth()
+                                    else onReactPostItem?.invoke(post, "like") ?: onLikePost(post.id)
+                                },
+                                onReact = { reaction ->
+                                    if (isGuest) onRequestAuth()
+                                    else onReactPostItem?.invoke(post, reaction)
+                                        ?: onReactPost?.invoke(post.id, reaction)
+                                        ?: onLikePost(post.id)
+                                },
+                                onOpenReactions = {
+                                    if (isGuest) onRequestAuth() else reactionsSheetPost = post
+                                },
+                                onComment = {
+                                    if (isGuest) onRequestAuth() else onCommentPost(post)
+                                },
+                                onSave = {
+                                    if (isGuest) onRequestAuth() else onSavePost(post.id)
+                                },
+                                onShare = {
+                                    if (isGuest) onRequestAuth()
+                                    else navController?.launchInteractiveTransition(DestinationType.OTHER) {
+                                        shareSheetPost = post
+                                    } ?: run { shareSheetPost = post }
+                                },
+                                onPlayMusic = { song -> onPlaySong?.invoke(song) },
+                                onPushMore = onPushMore,
+                                pushedPosts = pushedPosts,
+                                onDeletePost = { id ->
+                                    val songId = post.song?.id
+                                    if (songId != null && onDeleteSong != null) {
+                                        onDeleteSong(songId)
+                                    } else {
+                                        onDeletePost?.invoke(id)
+                                    }
+                                },
+                                onEditPost = onEditPost,
+                                onReportPost = onReportPost,
+                                onUserClick = {
+                                    onProfileClick(post.author)
+                                },
+                                modifier = Modifier.testTag("profile_music_item_${post.song?.id ?: post.id}")
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+                    }
+                }
+
+                "Market", "Shop" -> {
+                    if (userMarketPosts.isEmpty()) {
+                        item {
+                            EmptyStateView(
+                                icon = Icons.Filled.Storefront,
                                 title = "No products listed",
                                 subtitle = if (isMe) "List items for sale on MarketPoint!" else "${user.name} hasn't listed any items for sale."
                             )
                         }
                     } else {
-                        item {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = "Products (${userProducts.size})",
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 17.sp,
-                                    fontFamily = InterFontFamily,
-                                    color = AppColors.textPrimary,
-                                    modifier = Modifier.padding(bottom = 8.dp)
-                                )
-
-                                LazyVerticalGrid(
-                                    columns = GridCells.Fixed(2),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 800.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    items(userProducts, key = { it.id }) { product ->
-                                        Card(
-                                            shape = RoundedCornerShape(8.dp),
-                                            colors = CardDefaults.cardColors(containerColor = AppColors.bgCard),
-                                            border = androidx.compose.foundation.BorderStroke(1.dp, AppColors.border),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { onOpenProduct(product) }
-                                        ) {
-                                            Column {
-                                                AsyncImage(
-                                                    model = product.imageUrl,
-                                                    contentDescription = product.title,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .aspectRatio(1f)
-                                                )
-                                                Column(modifier = Modifier.padding(8.dp)) {
-                                                    Text(
-                                                        text = "${product.currency} ${String.format("%,.0f", product.price)}",
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        fontFamily = InterFontFamily,
-                                                        color = if (AppColors.isLight) AppColors.primaryBlue else Color(0xFF38BDF8),
-                                                        fontSize = 14.sp
-                                                    )
-                                                    Text(
-                                                        text = product.title,
-                                                        fontWeight = FontWeight.Medium,
-                                                        fontFamily = InterFontFamily,
-                                                        color = AppColors.textPrimary,
-                                                        fontSize = 13.sp,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(
-                                                        text = product.location,
-                                                        color = AppColors.textSecondary,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = FontWeight.Normal,
-                                                        fontFamily = InterFontFamily,
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
-                                        }
+                        items(userMarketPosts, key = { "profile_market_post_${it.product?.id ?: it.id}" }) { post ->
+                            PostCard(
+                                post = post,
+                                currentUser = currentUser,
+                                isFollowing = isFollowing,
+                                onFollowToggle = {
+                                    if (isGuest) onRequestAuth() else onFollowUser(user.id)
+                                },
+                                onLike = {
+                                    if (isGuest) onRequestAuth()
+                                    else onReactPostItem?.invoke(post, "like") ?: onLikePost(post.id)
+                                },
+                                onReact = { reaction ->
+                                    if (isGuest) onRequestAuth()
+                                    else onReactPostItem?.invoke(post, reaction)
+                                        ?: onReactPost?.invoke(post.id, reaction)
+                                        ?: onLikePost(post.id)
+                                },
+                                onOpenReactions = {
+                                    if (isGuest) onRequestAuth() else reactionsSheetPost = post
+                                },
+                                onComment = {
+                                    if (isGuest) onRequestAuth() else onCommentPost(post)
+                                },
+                                onSave = {
+                                    if (isGuest) onRequestAuth() else onSavePost(post.id)
+                                },
+                                onShare = {
+                                    if (isGuest) onRequestAuth()
+                                    else navController?.launchInteractiveTransition(DestinationType.OTHER) {
+                                        shareSheetPost = post
+                                    } ?: run { shareSheetPost = post }
+                                },
+                                onOpenProduct = { product -> onOpenProduct(product) },
+                                onOpenGallery = { imgs, idx ->
+                                    navController?.launchInteractiveTransition(DestinationType.POST) {
+                                        activePostForGallery = post
+                                        galleryState = Pair(imgs, idx)
+                                    } ?: run {
+                                        activePostForGallery = post
+                                        galleryState = Pair(imgs, idx)
                                     }
-                                }
-                            }
+                                },
+                                onPushMore = onPushMore,
+                                pushedPosts = pushedPosts,
+                                onDeletePost = { id ->
+                                    val productId = post.product?.id
+                                    if (productId != null && onDeleteProduct != null) {
+                                        onDeleteProduct(productId)
+                                    } else {
+                                        onDeletePost?.invoke(id)
+                                    }
+                                },
+                                onEditPost = onEditPost,
+                                onReportPost = onReportPost,
+                                onUserClick = {
+                                    onProfileClick(post.author)
+                                },
+                                modifier = Modifier.testTag("profile_market_item_${post.product?.id ?: post.id}")
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
                         }
                     }
                 }
@@ -1288,11 +1433,57 @@ fun ProfileScreen(
                     galleryState = null
                     activePostForGallery = null
                 },
-                onLike = { onLikePost(galleryPost.id) },
-                onReact = { reaction -> onReactPost?.invoke(galleryPost.id, reaction) ?: onLikePost(galleryPost.id) },
+                onLike = { onReactPostItem?.invoke(galleryPost, "like") ?: onLikePost(galleryPost.id) },
+                onReact = { reaction ->
+                    onReactPostItem?.invoke(galleryPost, reaction)
+                        ?: onReactPost?.invoke(galleryPost.id, reaction)
+                        ?: onLikePost(galleryPost.id)
+                },
                 onComment = { onCommentPost(galleryPost) },
-                onShare = { onSharePost(galleryPost.id) },
-                onSave = { onSavePost(galleryPost.id) }
+                onShare = { onSharePostItem?.invoke(galleryPost) ?: onSharePost(galleryPost.id) },
+                onSave = { onSavePost(galleryPost.id) },
+                onReportPost = { postId, reason -> onReportPost?.invoke(postId, reason) }
+            )
+        }
+
+        // Reactions Sheet Modal
+        reactionsSheetPost?.let { currentPost ->
+            ReactionsSheetDialog(
+                post = currentPost,
+                allUsers = allUsers,
+                onDismiss = { reactionsSheetPost = null },
+                onUserClick = {
+                    reactionsSheetPost = null
+                    onProfileClick(it)
+                }
+            )
+        }
+
+        // Share Sheet Modal
+        shareSheetPost?.let { currentPost ->
+            ShareBottomSheetDialog(
+                post = currentPost,
+                onDismiss = { shareSheetPost = null },
+                onShareToFeed = {
+                    shareSheetPost = null
+                    if (isGuest) onRequestAuth()
+                    else onSharePostItem?.invoke(currentPost) ?: onSharePost(currentPost.id)
+                },
+                onShareToGroup = {
+                    shareSheetPost = null
+                    if (isGuest) onRequestAuth()
+                    else onSharePostItem?.invoke(currentPost) ?: onSharePost(currentPost.id)
+                },
+                onSendMessage = {
+                    shareSheetPost = null
+                    if (isGuest) onRequestAuth()
+                    else onSharePostItem?.invoke(currentPost) ?: onSharePost(currentPost.id)
+                },
+                onCopyLink = {
+                    shareSheetPost = null
+                    if (isGuest) onRequestAuth()
+                    else onSharePostItem?.invoke(currentPost) ?: onSharePost(currentPost.id)
+                }
             )
         }
 

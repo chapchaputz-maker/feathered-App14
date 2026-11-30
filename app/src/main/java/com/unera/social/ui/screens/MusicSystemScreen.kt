@@ -352,8 +352,9 @@ fun MusicSystemScreen(
                         onOpenStudio = { activeView = MusicView.DASHBOARD },
                         onOpenAlbums = { activeView = MusicView.ALBUMS },
                         onArtistClick = { artistId ->
-                            selectedArtistId = artistId
-                            activeView = MusicView.ARTIST
+                            if (artistId > 0L) {
+                                onProfileClick(artistId)
+                            }
                         }
                     )
                 }
@@ -364,6 +365,9 @@ fun MusicSystemScreen(
                         onSelectAlbum = { album ->
                             selectedAlbumName = album.name
                             activeView = MusicView.ALBUM
+                        },
+                        onArtistClick = { artistId ->
+                            if (artistId > 0L) onProfileClick(artistId)
                         }
                     )
                 }
@@ -381,7 +385,10 @@ fun MusicSystemScreen(
                                 if (first != null) playSongItem(first)
                             },
                             onToggleLikeSong = { onToggleLikeTrack(it.id) },
-                            onBackToAlbums = { activeView = MusicView.ALBUMS }
+                            onBackToAlbums = { activeView = MusicView.ALBUMS },
+                            onArtistClick = { artistId ->
+                                if (artistId > 0L) onProfileClick(artistId)
+                            }
                         )
                     } else {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -563,7 +570,8 @@ private fun MusicFeedContent(
                     HeroBannerCard(
                         song = heroSong,
                         trackPlays = trackPlays,
-                        onPlay = { onPlaySong(heroSong) }
+                        onPlay = { onPlaySong(heroSong) },
+                        onArtistClick = { onArtistClick(heroSong.uploaderId) }
                     )
                 }
 
@@ -659,7 +667,10 @@ private fun MusicFeedContent(
                                     fontFamily = InterFontFamily,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable(enabled = currentTrack.uploaderId > 0L) {
+                                        onArtistClick(currentTrack.uploaderId)
+                                    }
                                 )
                             }
                         }
@@ -703,6 +714,7 @@ private fun MusicFeedContent(
                     isLiked = "music:${song.id}" in likedTrackKeys,
                     onPlay = { onPlaySong(song) },
                     onToggleLike = { onToggleLikeSong(song) },
+                    onArtistClick = { onArtistClick(song.uploaderId) },
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
             }
@@ -880,6 +892,7 @@ private fun MusicFeedContent(
                     isCurrent = currentTrack?.id == song.id,
                     onPlay = { onPlaySong(song) },
                     onToggleLike = { onToggleLikeSong(song) },
+                    onArtistClick = { onArtistClick(song.uploaderId) },
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
             }
@@ -891,7 +904,8 @@ private fun MusicFeedContent(
 private fun HeroBannerCard(
     song: Song,
     trackPlays: Map<String, Long>,
-    onPlay: () -> Unit
+    onPlay: () -> Unit,
+    onArtistClick: () -> Unit = {}
 ) {
     val plays = trackPlays["music:${song.id}"] ?: song.stats.plays
 
@@ -967,7 +981,10 @@ private fun HeroBannerCard(
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 13.sp,
                     fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable(enabled = song.uploaderId > 0L) { onArtistClick() }
+                        .padding(vertical = 2.dp)
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
@@ -1232,7 +1249,7 @@ private fun MusicFeedCard(
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.clickable { onArtistClick() }
+            modifier = Modifier.clickable(enabled = song.uploaderId > 0L) { onArtistClick() }
         ) {
             Text(
                 text = song.artist,
@@ -1259,6 +1276,7 @@ private fun SongRankedListItem(
     isCurrent: Boolean,
     onPlay: () -> Unit,
     onToggleLike: () -> Unit,
+    onArtistClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -1308,7 +1326,10 @@ private fun SongRankedListItem(
                     fontFamily = InterFontFamily,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clickable(enabled = song.uploaderId > 0L) { onArtistClick() }
+                        .padding(vertical = 2.dp)
                 )
             }
 
@@ -1338,6 +1359,7 @@ private fun SongRowItem(
     isLiked: Boolean,
     onPlay: () -> Unit,
     onToggleLike: () -> Unit,
+    onArtistClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -1369,15 +1391,33 @@ private fun SongRowItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = "${song.artist} • ${song.genre}",
-                    color = AppColors.textSecondary,
-                    fontSize = 13.sp,
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = song.artist,
+                        color = AppColors.textSecondary,
+                        fontSize = 13.sp,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clickable(enabled = song.uploaderId > 0L) { onArtistClick() }
+                            .padding(vertical = 2.dp)
+                    )
+                    Text(
+                        text = " • ${song.genre}",
+                        color = AppColors.textSecondary,
+                        fontSize = 13.sp,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             IconButton(onClick = onToggleLike) {
@@ -1399,7 +1439,8 @@ private fun SongRowItem(
 @Composable
 private fun AlbumsListContent(
     albums: List<Album>,
-    onSelectAlbum: (Album) -> Unit
+    onSelectAlbum: (Album) -> Unit,
+    onArtistClick: (Long) -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1455,6 +1496,7 @@ private fun AlbumsListContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val albumUploaderId = album.songs.firstOrNull()?.uploaderId ?: 0L
                         Text(
                             text = album.artist,
                             color = AppColors.textSecondary,
@@ -1462,7 +1504,10 @@ private fun AlbumsListContent(
                             fontFamily = InterFontFamily,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clickable(enabled = albumUploaderId > 0L) { onArtistClick(albumUploaderId) }
+                                .padding(vertical = 2.dp)
                         )
                         Text(
                             text = "${album.totalTracks} songs",
@@ -1515,12 +1560,16 @@ private fun AlbumsListContent(
                             fontFamily = InterFontFamily,
                             fontWeight = FontWeight.SemiBold
                         )
+                        val albumRowUploaderId = album.songs.firstOrNull()?.uploaderId ?: 0L
                         Text(
                             text = album.artist,
                             color = AppColors.textSecondary,
                             fontSize = 13.sp,
                             fontFamily = InterFontFamily,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clickable(enabled = albumRowUploaderId > 0L) { onArtistClick(albumRowUploaderId) }
+                                .padding(vertical = 2.dp)
                         )
                         Text(
                             text = "${album.totalTracks} tracks",
@@ -1555,7 +1604,8 @@ private fun AlbumDetailContent(
     onPlaySong: (Song) -> Unit,
     onPlayAll: () -> Unit,
     onToggleLikeSong: (Song) -> Unit,
-    onBackToAlbums: () -> Unit
+    onBackToAlbums: () -> Unit,
+    onArtistClick: (Long) -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1621,12 +1671,16 @@ private fun AlbumDetailContent(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Spacer(modifier = Modifier.height(4.dp))
+                            val albumDetailUploaderId = album.songs.firstOrNull()?.uploaderId ?: 0L
                             Text(
                                 text = album.artist,
                                 color = Color.White.copy(alpha = 0.85f),
                                 fontSize = 15.sp,
                                 fontFamily = InterFontFamily,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clickable(enabled = albumDetailUploaderId > 0L) { onArtistClick(albumDetailUploaderId) }
+                                    .padding(vertical = 2.dp)
                             )
                             Text(
                                 text = "${album.totalTracks} songs",
@@ -1708,7 +1762,10 @@ private fun AlbumDetailContent(
                             fontFamily = InterFontFamily,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clickable(enabled = song.uploaderId > 0L) { onArtistClick(song.uploaderId) }
+                                .padding(vertical = 2.dp)
                         )
                     }
 

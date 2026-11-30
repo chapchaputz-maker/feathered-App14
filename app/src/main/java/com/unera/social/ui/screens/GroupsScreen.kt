@@ -72,6 +72,7 @@ import com.unera.social.ui.components.FacebookReactionButton
 import com.unera.social.ui.components.FacebookReactionSummaryRow
 import com.unera.social.ui.components.REACTION_EMOJIS
 import com.unera.social.ui.components.TextPostBackgroundView
+import com.unera.social.ui.components.commentBubbleBackgroundColor
 import com.unera.social.ui.components.getReactionEmoji
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Path
@@ -2169,7 +2170,7 @@ fun GroupPostCard(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(16.dp))
-                                    .background(AppColors.bgCardElevated)
+                                    .background(commentBubbleBackgroundColor())
                                     .clickable(onClick = onComment)
                                     .padding(horizontal = 14.dp, vertical = 10.dp)
                             ) {
@@ -2297,7 +2298,7 @@ fun GroupPostCard(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(14.dp))
-                                        .background(AppColors.bgCardElevated)
+                                        .background(commentBubbleBackgroundColor())
                                         .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
                                     val annotatedString = buildAnnotatedString {

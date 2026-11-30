@@ -125,7 +125,7 @@ fun CommentActionModal(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp)),
-                        color = AppColors.bgInput,
+                        color = commentBubbleBackgroundColor(),
                         border = androidx.compose.foundation.BorderStroke(1.dp, AppColors.border)
                     ) {
                         Row(
@@ -568,6 +568,60 @@ private fun ActionRow(
                 tint = AppColors.textMuted,
                 modifier = Modifier.size(18.dp)
             )
+        }
+    }
+}
+
+/**
+ * Soft, low-shade background color for comment and reply bubbles across Discussions/Comments views.
+ */
+@Composable
+fun commentBubbleBackgroundColor(isHighlighted: Boolean = false): Color {
+    return if (isHighlighted) {
+        if (AppColors.isLight) AppColors.bgBlueTint.copy(alpha = 0.65f) else Color(0xFF1A2E4D).copy(alpha = 0.55f)
+    } else {
+        if (AppColors.isLight) Color(0xFF0F172A).copy(alpha = 0.035f) else Color(0xFF1E293B).copy(alpha = 0.36f)
+    }
+}
+
+/**
+ * In-dialog loader overlay shown briefly when opening Reply or the Comment three-dot options menu.
+ */
+@Composable
+fun CommentActionLoaderOverlay(
+    visible: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (!visible) return
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.16f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
+            .testTag("comment_action_loader"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = AppColors.bgCard,
+            tonalElevation = 6.dp,
+            shadowElevation = 8.dp,
+            border = androidx.compose.foundation.BorderStroke(1.dp, AppColors.border)
+        ) {
+            Box(
+                modifier = Modifier.padding(18.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(30.dp),
+                    color = AppColors.primaryBlue,
+                    strokeWidth = 3.dp
+                )
+            }
         }
     }
 }

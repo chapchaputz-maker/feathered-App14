@@ -51,13 +51,20 @@ import com.unera.social.data.RemotePostBackground
 import com.unera.social.ui.components.ALL_TEXT_POST_BACKGROUNDS
 import com.unera.social.ui.components.AnimatedBgCategory
 import com.unera.social.ui.components.AnimatedPostBackground
+import com.unera.social.ui.components.CommentActionLoaderOverlay
 import com.unera.social.ui.components.CommentActionModal
+import com.unera.social.ui.components.FeatheredAvatar
 import com.unera.social.ui.components.RemoteImageBackgroundLayer
 import com.unera.social.ui.components.TextPostBackgroundTemplate
 import com.unera.social.ui.components.VerifiedBadge
+import com.unera.social.ui.components.commentBubbleBackgroundColor
 import com.unera.social.ui.navigation.CoordinatedDestinationReveal
 import com.unera.social.ui.navigation.DestinationType
 import com.unera.social.ui.theme.*
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
@@ -1754,8 +1761,27 @@ fun CommentsDialog(
     onAddComment: (String) -> Unit,
     onDeleteComment: ((Long) -> Unit)? = null
 ) {
+    val coroutineScope = rememberCoroutineScope()
     var commentText by remember { mutableStateOf("") }
     var selectedCommentForActions by remember { mutableStateOf<Comment?>(null) }
+    var isActionLoading by remember { mutableStateOf(false) }
+    var actionLoaderJob by remember { mutableStateOf<Job?>(null) }
+    val commentInputFocusRequester = remember { FocusRequester() }
+    DisposableEffect(Unit) {
+        onDispose { actionLoaderJob?.cancel() }
+    }
+    fun runWithCommentActionLoader(action: () -> Unit) {
+        actionLoaderJob?.cancel()
+        actionLoaderJob = coroutineScope.launch {
+            isActionLoading = true
+            try {
+                delay(200)
+                action()
+            } finally {
+                isActionLoading = false
+            }
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -1766,6 +1792,7 @@ fun CommentsDialog(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = AppColors.bgCard)
         ) {
+            Box(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Header
                 Row(
@@ -1828,7 +1855,11 @@ fun CommentsDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
-                                    .clickable { selectedCommentForActions = comment }
+                                    .clickable {
+                                        runWithCommentActionLoader {
+                                            selectedCommentForActions = comment
+                                        }
+                                    }
                             ) {
                                 AsyncImage(
                                     model = comment.author.profileImageUrl,
@@ -1843,7 +1874,7 @@ fun CommentsDialog(
                                     modifier = Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(AppColors.bgInput)
+                                        .background(commentBubbleBackgroundColor())
                                         .padding(10.dp)
                                 ) {
                                     Row(
@@ -1907,6 +1938,7 @@ fun CommentsDialog(
                         placeholder = { Text("Write a comment…", color = AppColors.textMuted, fontSize = 13.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal) },
                         modifier = Modifier
                             .weight(1f)
+                            .focusRequester(commentInputFocusRequester)
                             .testTag("add_comment_input"),
                         shape = RoundedCornerShape(20.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -1944,6 +1976,9 @@ fun CommentsDialog(
                     }
                 }
             }
+
+            CommentActionLoaderOverlay(visible = isActionLoading)
+            }
         }
     }
 
@@ -1960,6 +1995,7 @@ fun CommentsDialog(
             },
             onReply = { comment ->
                 commentText = "@${comment.author.name} "
+                runCatching { commentInputFocusRequester.requestFocus() }
             }
         )
     }
@@ -1969,7 +2005,8 @@ fun CommentsDialog(
 fun ProductDetailDialog(
     product: Product,
     onDismiss: () -> Unit,
-    onContactSeller: (User) -> Unit
+    onContactSeller: (User) -> Unit,
+    onSellerClick: (User) -> Unit = {}
 ) {
     val allImages = if (product.images.isNotEmpty()) product.images else listOf(product.imageUrl)
     val imagePagerState = rememberPagerState(pageCount = { allImages.size.coerceAtLeast(1) })
@@ -2241,40 +2278,59 @@ fun ProductDetailDialog(
                                 .padding(16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            AsyncImage(
-                                model = product.seller.profileImageUrl,
-                                contentDescription = product.seller.name,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .background(AppColors.bgInput)
-                            )
-
-                            Spacer(modifier = Modifier.width(12.dp))
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = product.seller.name,
-                                        fontFamily = InterFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 18.sp,
-                                        color = AppColors.textPrimary
-                                    )
-                                    if (product.seller.isVerified) {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        VerifiedBadge(size = 16.dp)
-                                    }
-                                }
-                                Text(
-                                    text = "Seller",
-                                    fontSize = 12.sp,
-                                    fontFamily = InterFontFamily,
-                                    fontWeight = FontWeight.Normal,
-                                    color = AppColors.textSecondary
-                                )
+                            val sellerDisplayName = remember(product.seller.name, product.seller.username) {
+                                product.seller.name.trim()
+                                    .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && !it.equals("undefined", ignoreCase = true) }
+                                    ?: product.seller.username.removePrefix("@").trim()
+                                        .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && !it.equals("undefined", ignoreCase = true) }
+                                    ?: "Seller"
                             }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = product.seller.id > 0L) {
+                                        onSellerClick(product.seller.copy(name = sellerDisplayName))
+                                    }
+                                    .padding(vertical = 4.dp, horizontal = 4.dp)
+                                    .testTag("product_detail_seller_profile"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FeatheredAvatar(
+                                    name = sellerDisplayName,
+                                    username = product.seller.username,
+                                    imageUrl = product.seller.profileImageUrl,
+                                    size = 48.dp,
+                                    fontSize = 18.sp
+                                )
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = sellerDisplayName,
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp,
+                                            color = AppColors.textPrimary
+                                        )
+                                        if (product.seller.isVerified) {
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            VerifiedBadge(size = 16.dp)
+                                        }
+                                    }
+                                    Text(
+                                        text = "Seller",
+                                        fontSize = 12.sp,
+                                        fontFamily = InterFontFamily,
+                                        fontWeight = FontWeight.Normal,
+                                        color = AppColors.textSecondary
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
 
                             // Message Button
                             IconButton(

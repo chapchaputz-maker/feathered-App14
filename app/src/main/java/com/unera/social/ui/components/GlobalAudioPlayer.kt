@@ -157,6 +157,7 @@ fun GlobalAudioPlayer(
         onDownload = onDownload,
         onClose = onClose,
         onClick = onExpand,
+        onArtistClick = { onArtistClick(currentTrack.uploaderId) },
         modifier = modifier
     )
 
@@ -246,6 +247,7 @@ fun MiniAudioPlayerBar(
     onDownload: () -> Unit,
     onClose: () -> Unit,
     onClick: () -> Unit,
+    onArtistClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val trackCover = if (track.cover.isNotBlank()) track.cover else DEFAULT_MUSIC_COVER
@@ -314,7 +316,10 @@ fun MiniAudioPlayerBar(
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clickable(enabled = track.uploaderId > 0L) { onArtistClick() }
+                            .padding(vertical = 2.dp)
                     ) {
                         Text(
                             text = track.artist,
@@ -634,7 +639,7 @@ fun ExpandedAudioPlayerDialog(
                                 .clip(RoundedCornerShape(20.dp))
                                 .background(AppColors.bgCard)
                                 .border(1.dp, AppColors.border, RoundedCornerShape(20.dp))
-                                .clickable { onArtistClick(track.uploaderId) }
+                                .clickable(enabled = track.uploaderId > 0L) { onArtistClick(track.uploaderId) }
                                 .padding(horizontal = 14.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)

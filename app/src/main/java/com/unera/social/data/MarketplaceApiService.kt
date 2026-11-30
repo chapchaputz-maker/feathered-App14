@@ -831,18 +831,60 @@ object MarketplaceApiService {
 
         val primaryImage = imagesList.firstOrNull() ?: "https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?w=800"
 
-        val sellerId = obj.optLong("seller_id", obj.optLong("user_id", 101L))
-        val sellerName = obj.optString("seller_name", obj.optString("seller_username", obj.optString("username", obj.optString("name", "Seller"))))
-        val sellerAvatar = obj.optString("seller_avatar", obj.optString("profile_image_url", obj.optString("avatar_url", "")))
-            .ifBlank { "https://ui-avatars.com/api/?name=${sellerName.replace(" ", "+")}&background=1877F2&color=FFFFFF" }
+        fun JSONObject.optCleanString(key: String): String {
+            if (!has(key) || isNull(key)) return ""
+            val v = optString(key, "").trim()
+            return if (v.equals("null", ignoreCase = true) || v.equals("undefined", ignoreCase = true)) "" else v
+        }
+
+        val sellerObj = obj.optJSONObject("seller") ?: obj.optJSONObject("user") ?: obj.optJSONObject("author")
+        val sellerId = obj.optLong("seller_id", 0L).takeIf { it > 0L }
+            ?: obj.optLong("sellerId", 0L).takeIf { it > 0L }
+            ?: obj.optLong("user_id", 0L).takeIf { it > 0L }
+            ?: obj.optLong("userId", 0L).takeIf { it > 0L }
+            ?: obj.optLong("owner_id", 0L).takeIf { it > 0L }
+            ?: sellerObj?.optLong("id", 0L)?.takeIf { it > 0L }
+            ?: sellerObj?.optLong("user_id", 0L)?.takeIf { it > 0L }
+            ?: 101L
+
+        val sellerUsernameRaw = obj.optCleanString("seller_username")
+            .ifBlank { obj.optCleanString("sellerUsername") }
+            .ifBlank { sellerObj?.optCleanString("username").orEmpty() }
+            .ifBlank { obj.optCleanString("user_username") }
+            .ifBlank { obj.optCleanString("username") }
+
+        val sellerName = obj.optCleanString("seller_name")
+            .ifBlank { obj.optCleanString("sellerName") }
+            .ifBlank { sellerObj?.optCleanString("name").orEmpty() }
+            .ifBlank { sellerObj?.optCleanString("display_name").orEmpty() }
+            .ifBlank { obj.optCleanString("owner_name") }
+            .ifBlank { obj.optCleanString("author_name") }
+            .ifBlank { obj.optCleanString("user_name") }
+            .ifBlank { obj.optCleanString("display_name") }
+            .ifBlank { obj.optCleanString("name") }
+            .ifBlank { sellerUsernameRaw.removePrefix("@") }
+            .ifBlank { "Seller" }
+
+        val sellerAvatar = obj.optCleanString("seller_avatar")
+            .ifBlank { obj.optCleanString("sellerAvatar") }
+            .ifBlank { sellerObj?.optCleanString("profile_image_url").orEmpty() }
+            .ifBlank { sellerObj?.optCleanString("avatar_url").orEmpty() }
+            .ifBlank { sellerObj?.optCleanString("avatar").orEmpty() }
+            .ifBlank { obj.optCleanString("profile_image_url") }
+            .ifBlank { obj.optCleanString("avatar_url") }
+            .ifBlank { obj.optCleanString("avatar") }
+
+        val finalSellerUsername = sellerUsernameRaw.ifBlank {
+            sellerName.lowercase().replace(Regex("\\s+"), "_")
+        }
 
         val seller = User(
             id = sellerId,
             name = sellerName,
-            username = obj.optString("seller_username", sellerName.lowercase().replace(" ", "_")),
+            username = finalSellerUsername,
             profileImageUrl = sellerAvatar,
             location = address,
-            isVerified = obj.optBoolean("seller_is_verified", obj.optBoolean("is_verified", false)) || obj.optInt("seller_is_verified", 0) == 1
+            isVerified = obj.optBoolean("seller_is_verified", obj.optBoolean("is_verified", sellerObj?.optBoolean("is_verified", false) ?: false)) || obj.optInt("seller_is_verified", 0) == 1
         )
 
         val views = obj.optInt("views", obj.optInt("views_count", 0))

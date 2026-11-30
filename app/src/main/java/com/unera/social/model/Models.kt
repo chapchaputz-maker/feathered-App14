@@ -521,7 +521,28 @@ data class Product(
     val sharesCount: Int = 0,
     val isLiked: Boolean = false,
     val myReaction: String? = null
-)
+) {
+    fun toPost(): Post = Post(
+        id = id,
+        author = seller,
+        content = description.ifBlank { title },
+        mediaUrl = imageUrl,
+        mediaUrls = if (images.isNotEmpty()) images else if (imageUrl.isNotBlank()) listOf(imageUrl) else emptyList(),
+        timestamp = createdAt.ifBlank { "Recently" },
+        likesCount = likesCount,
+        commentsCount = commentsCount,
+        sharesCount = sharesCount,
+        isLiked = isLiked,
+        isSaved = isSaved,
+        myReaction = myReaction,
+        location = location,
+        postType = "product",
+        isSponsored = isSponsored,
+        product = this,
+        createdAt = createdAt.takeIf { it.isNotBlank() },
+        userId = seller.id
+    )
+}
 
 data class LocationSearchResult(
     val displayName: String,
@@ -684,7 +705,33 @@ data class Song(
     val album: String = "Single",
     val isVerified: Boolean = false,
     val stats: SongStats = SongStats()
-)
+) {
+    fun toPost(
+        author: User,
+        isLiked: Boolean = false,
+        myReaction: String? = null,
+        commentsCount: Int = 0
+    ): Post {
+        val resolvedId = id.toLongOrNull() ?: kotlin.math.abs(id.hashCode().toLong()).let { if (it == 0L) 1L else it }
+        return Post(
+            id = resolvedId,
+            author = author,
+            content = title,
+            mediaUrl = null,
+            mediaUrls = emptyList(),
+            timestamp = uploadDate.ifBlank { "Recently" },
+            likesCount = stats.likes.toInt(),
+            commentsCount = commentsCount,
+            sharesCount = stats.shares.toInt(),
+            isLiked = isLiked || myReaction != null,
+            myReaction = myReaction ?: if (isLiked) "like" else null,
+            postType = "music",
+            song = this,
+            createdAt = uploadDate.takeIf { it.isNotBlank() },
+            userId = uploaderId
+        )
+    }
+}
 
 data class AudioTrack(
     val id: String,

@@ -231,12 +231,14 @@ object PostsApiService {
         type: String? = null,
         visibility: String = "public"
     ): Post? = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
         try {
             val url = URL("$BASE_URL/api/posts")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 20000
-                readTimeout = 20000
+                connectTimeout = 60000
+                readTimeout = 120000
+                useCaches = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
@@ -372,9 +374,10 @@ object PostsApiService {
                     return@withContext parseFeedItemToPost(postObj)
                 }
             }
-            conn.disconnect()
         } catch (e: Exception) {
             e.printStackTrace()
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
         null
     }
@@ -559,6 +562,34 @@ object PostsApiService {
             val pImages = extractMediaUrls(pObj).ifEmpty { mediaUrls }
             val pPrimaryImg = pImages.firstOrNull() ?: mediaUrl ?: "https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?w=800"
 
+            fun JSONObject.optClean(key: String): String {
+                if (!has(key) || isNull(key)) return ""
+                val v = optString(key, "").trim()
+                return if (v.equals("null", ignoreCase = true) || v.equals("undefined", ignoreCase = true)) "" else v
+            }
+            val pSellerObj = pObj.optJSONObject("seller") ?: pObj.optJSONObject("user") ?: obj.optJSONObject("seller")
+            val pSellerName = author.name.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && !it.equals("undefined", ignoreCase = true) }
+                ?: pObj.optClean("seller_name")
+                    .ifBlank { pObj.optClean("sellerName") }
+                    .ifBlank { obj.optClean("seller_name") }
+                    .ifBlank { pSellerObj?.optClean("name").orEmpty() }
+                    .ifBlank { pSellerObj?.optClean("username")?.removePrefix("@").orEmpty() }
+                    .ifBlank { pObj.optClean("seller_username").removePrefix("@") }
+                    .ifBlank { author.username.removePrefix("@") }
+                    .ifBlank { "Seller" }
+            val pSellerId = author.id.takeIf { it > 0L }
+                ?: pObj.optLong("seller_id", pObj.optLong("user_id", pSellerObj?.optLong("id", 0L) ?: 0L))
+            val pSellerAvatar = author.profileImageUrl.ifBlank {
+                pObj.optClean("seller_avatar")
+                    .ifBlank { pSellerObj?.optClean("profile_image_url").orEmpty() }
+                    .ifBlank { pSellerObj?.optClean("avatar_url").orEmpty() }
+            }
+            val resolvedSeller = author.copy(
+                id = if (pSellerId > 0L) pSellerId else author.id,
+                name = pSellerName,
+                profileImageUrl = pSellerAvatar
+            )
+
             Product(
                 id = pId,
                 title = pTitle,
@@ -571,7 +602,7 @@ object PostsApiService {
                 imageUrl = pPrimaryImg,
                 images = pImages,
                 description = pDesc,
-                seller = author,
+                seller = resolvedSeller,
                 views = obj.optInt("views", 0),
                 likesCount = likesCount,
                 commentsCount = commentsCount,
@@ -645,7 +676,7 @@ object PostsApiService {
             isProductShare -> {
                 val spObj = obj.optJSONObject("shared_product") ?: obj.optJSONObject("shared_post")
                 if (spObj != null) {
-                    val p = MarketplaceApiService.parseProductJson(spObj) ?: Product(
+                    val parsedP = MarketplaceApiService.parseProductJson(spObj) ?: Product(
                         id = spObj.optLong("product_id", spObj.optLong("id", 0L)),
                         title = spObj.optString("title", "Marketplace Item"),
                         price = spObj.optDouble("price", spObj.optDouble("main_price", 0.0)),
@@ -655,6 +686,9 @@ object PostsApiService {
                         description = spObj.optString("description", ""),
                         seller = author
                     )
+                    val p = if ((parsedP.seller.name.isBlank() || parsedP.seller.name == "Seller" || parsedP.seller.name.equals("null", true)) && author.name.isNotBlank() && !author.name.equals("null", true)) {
+                        parsedP.copy(seller = author)
+                    } else parsedP
                     Post(
                         id = p.id,
                         author = p.seller,
@@ -1438,6 +1472,45 @@ object PostsApiService {
         } catch (_: Exception) {
             false
         }
+    }
+
+    /**
+     * Report a post to moderators via POST /api/posts/{postId}/report
+     */
+    suspend fun reportPost(postId: Long, userId: Long, reason: String = "Inappropriate content"): Boolean = withContext(Dispatchers.IO) {
+        if (postId <= 0L) return@withContext false
+        val endpoints = listOf(
+            "$BASE_URL/api/posts/$postId/report",
+            "$BASE_URL/api/reports"
+        )
+        for (endpoint in endpoints) {
+            try {
+                val url = URL(endpoint)
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", USER_AGENT)
+                    if (userId > 0L) setRequestProperty("x-user-id", userId.toString())
+                }
+                val payload = JSONObject().apply {
+                    put("post_id", postId)
+                    put("target_type", "post")
+                    put("target_id", postId)
+                    if (userId > 0L) put("user_id", userId)
+                    put("reason", reason)
+                }
+                OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code in 200..299) return@withContext true
+            } catch (_: Exception) {
+            }
+        }
+        false
     }
 }
 

@@ -22,14 +22,21 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import com.unera.social.model.MediaMetaItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -891,8 +898,79 @@ object MediaUploadHelper {
         }
     }
 
+    internal fun buildMultipartFilePrefixBytes(
+        boundary: String,
+        fileName: String,
+        mimeType: String
+    ): ByteArray {
+        val sb = StringBuilder()
+        sb.append("--").append(boundary).append("\r\n")
+        sb.append("Content-Disposition: form-data; name=\"file\"; filename=\"").append(fileName).append("\"\r\n")
+        sb.append("Content-Type: ").append(mimeType).append("\r\n\r\n")
+        return sb.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    internal fun buildMultipartFileSuffixBytes(
+        boundary: String,
+        fileName: String,
+        mimeType: String,
+        folder: String,
+        timestampMs: Long
+    ): ByteArray {
+        val sb = StringBuilder()
+        sb.append("\r\n")
+        sb.append("--").append(boundary).append("\r\n")
+        sb.append("Content-Disposition: form-data; name=\"filename\"\r\n\r\n")
+        sb.append(fileName).append("\r\n")
+        sb.append("--").append(boundary).append("\r\n")
+        sb.append("Content-Disposition: form-data; name=\"type\"\r\n\r\n")
+        sb.append(mimeType).append("\r\n")
+        sb.append("--").append(boundary).append("\r\n")
+        sb.append("Content-Disposition: form-data; name=\"folder\"\r\n\r\n")
+        sb.append(folder).append("\r\n")
+        sb.append("--").append(boundary).append("\r\n")
+        sb.append("Content-Disposition: form-data; name=\"timestamp\"\r\n\r\n")
+        sb.append(timestampMs).append("\r\n")
+        sb.append("--").append(boundary).append("--\r\n")
+        return sb.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    internal fun calculateMultipartContentLength(
+        prefixBytes: ByteArray,
+        fileLength: Long,
+        suffixBytes: ByteArray
+    ): Long {
+        if (fileLength < 0L) return -1L
+        return prefixBytes.size.toLong() + fileLength + suffixBytes.size.toLong()
+    }
+
+    private fun resolveUriFileSize(context: Context, uri: Uri): Long {
+        if (uri.scheme == "file") {
+            try {
+                val len = File(uri.path ?: "").length()
+                if (len > 0L) return len
+            } catch (_: Exception) {}
+        }
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                if (pfd.statSize > 0L) return pfd.statSize
+            }
+        } catch (_: Exception) {}
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIndex != -1 && cursor.moveToFirst()) {
+                    val len = cursor.getLong(sizeIndex)
+                    if (len > 0L) return len
+                }
+            }
+        } catch (_: Exception) {}
+        return -1L
+    }
+
     /**
-     * Streams video file directly to POST /api/upload in 64KB chunks.
+     * Streams video file directly to POST /api/upload in 64KB chunks with fixed-length streaming
+     * (zero in-memory request buffering, safe for large MB videos).
      */
     suspend fun uploadVideoFile(
         file: File,
@@ -900,83 +978,97 @@ object MediaUploadHelper {
         onProgress: ((Float) -> Unit)? = null
     ): String? = withContext(Dispatchers.IO) {
         if (!file.exists() || file.length() <= 0L) return@withContext null
-        var inputStream: java.io.FileInputStream? = null
-        try {
-            val fileSize = file.length()
-            inputStream = java.io.FileInputStream(file)
-            val fileName = "video_${System.currentTimeMillis()}_${file.name}"
-            val mimeType = "video/mp4"
+        val fileSize = file.length()
+        val maxAttempts = 2
 
-            val boundary = "==FeatheredVideo-${UUID.randomUUID()}=="
-            val urlString = "$BASE_URL/api/upload"
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 60000
-                readTimeout = 60000
-                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-                setRequestProperty("User-Agent", USER_AGENT)
-            }
+        for (attempt in 1..maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            var inputStream: FileInputStream? = null
+            var conn: HttpURLConnection? = null
+            try {
+                inputStream = FileInputStream(file)
+                val nowMs = System.currentTimeMillis()
+                val fileName = "video_${nowMs}_${file.name}"
+                val mimeType = "video/mp4"
 
-            val dos = DataOutputStream(conn.outputStream)
+                val boundary = "==FeatheredVideo-${UUID.randomUUID()}=="
+                val prefixBytes = buildMultipartFilePrefixBytes(boundary, fileName, mimeType)
+                val suffixBytes = buildMultipartFileSuffixBytes(boundary, fileName, mimeType, folder, nowMs)
+                val totalLength = calculateMultipartContentLength(prefixBytes, fileSize, suffixBytes)
 
-            // file header
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n")
-            dos.writeBytes("Content-Type: $mimeType\r\n\r\n")
-
-            // stream bytes in 64KB chunks
-            val buffer = ByteArray(65536)
-            var bytesRead: Int
-            var totalTransferred = 0L
-
-            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                dos.write(buffer, 0, bytesRead)
-                totalTransferred += bytesRead
-                if (fileSize > 0) {
-                    val pct = (totalTransferred.toFloat() / fileSize.toFloat()).coerceIn(0f, 1f)
-                    onProgress?.invoke(pct)
+                val urlString = "$BASE_URL/api/upload"
+                conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    doInput = true
+                    useCaches = false
+                    connectTimeout = 120_000
+                    readTimeout = 900_000
+                    if (totalLength > 0L) {
+                        setFixedLengthStreamingMode(totalLength)
+                    } else {
+                        setChunkedStreamingMode(65536)
+                    }
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", USER_AGENT)
                 }
-            }
-            dos.writeBytes("\r\n")
 
-            // filename
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"filename\"\r\n\r\n")
-            dos.writeBytes("$fileName\r\n")
+                BufferedOutputStream(conn.outputStream, 65536).use { out ->
+                    out.write(prefixBytes)
 
-            // type
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"type\"\r\n\r\n")
-            dos.writeBytes("$mimeType\r\n")
+                    val buffer = ByteArray(65536)
+                    var bytesRead: Int
+                    var totalTransferred = 0L
+                    var lastReportedPct = -1f
+                    var lastReportTimeMs = 0L
 
-            // folder
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"folder\"\r\n\r\n")
-            dos.writeBytes("$folder\r\n")
+                    while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                        currentCoroutineContext().ensureActive()
+                        out.write(buffer, 0, bytesRead)
+                        totalTransferred += bytesRead
+                        if (fileSize > 0L && onProgress != null) {
+                            val pct = (totalTransferred.toFloat() / fileSize.toFloat()).coerceIn(0f, 1f)
+                            val now = System.currentTimeMillis()
+                            if (pct >= 1f || pct - lastReportedPct >= 0.005f || now - lastReportTimeMs >= 150L) {
+                                lastReportedPct = pct
+                                lastReportTimeMs = now
+                                onProgress.invoke(pct)
+                            }
+                        }
+                    }
 
-            // timestamp
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"timestamp\"\r\n\r\n")
-            dos.writeBytes("${System.currentTimeMillis()}\r\n")
-
-            dos.writeBytes("--$boundary--\r\n")
-            dos.flush()
-            dos.close()
-
-            if (conn.responseCode in 200..299) {
-                val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }.trim()
-                if (text.startsWith("{")) {
-                    val json = JSONObject(text)
-                    val url = json.optString("url")
-                    if (url.isNotBlank()) return@withContext url
+                    out.write(suffixBytes)
+                    out.flush()
                 }
+
+                val responseCode = conn.responseCode
+                if (responseCode in 200..299) {
+                    val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }.trim()
+                    if (text.startsWith("{")) {
+                        val json = JSONObject(text)
+                        val url = extractUploadUrl(json)
+                        if (!url.isNullOrBlank()) return@withContext url
+                    }
+                    android.util.Log.w("MediaUploadHelper", "uploadVideoFile($folder) 2xx without url: $text")
+                } else {
+                    val errText = try {
+                        conn.errorStream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } } ?: ""
+                    } catch (_: Exception) { "" }
+                    android.util.Log.e("MediaUploadHelper", "uploadVideoFile($folder) HTTP $responseCode (attempt $attempt/$maxAttempts): $errText")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                android.util.Log.e("MediaUploadHelper", "uploadVideoFile($folder) failed (attempt $attempt/$maxAttempts): ${t.message}", t)
+            } finally {
+                try { inputStream?.close() } catch (_: Exception) {}
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
-            conn.disconnect()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } finally {
-            try { inputStream?.close() } catch (_: Exception) {}
+
+            if (attempt < maxAttempts && currentCoroutineContext().isActive) {
+                delay(2000L)
+            }
         }
         null
     }
@@ -1502,7 +1594,8 @@ object MediaUploadHelper {
     }
 
     /**
-     * Streams video from Uri to POST /api/upload to avoid OutOfMemoryError.
+     * Streams video from Uri to POST /api/upload using fixed-length or chunked streaming
+     * to prevent OutOfMemoryError on large MB videos.
      */
     suspend fun uploadVideoFromUri(
         context: Context,
@@ -1510,92 +1603,98 @@ object MediaUploadHelper {
         folder: String = "posts/videos/720p",
         onProgress: ((Float) -> Unit)? = null
     ): String? = withContext(Dispatchers.IO) {
-        var inputStream: InputStream? = null
-        try {
-            var fileSize = -1L
+        val appContext = context.applicationContext
+        val fileSize = resolveUriFileSize(appContext, uri)
+        val mimeType = try { appContext.contentResolver.getType(uri) } catch (_: Exception) { null } ?: "video/mp4"
+        val maxAttempts = 2
+
+        for (attempt in 1..maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            var inputStream: InputStream? = null
+            var conn: HttpURLConnection? = null
             try {
-                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (sizeIndex != -1 && cursor.moveToFirst()) {
-                        fileSize = cursor.getLong(sizeIndex)
+                inputStream = appContext.contentResolver.openInputStream(uri) ?: return@withContext null
+                val nowMs = System.currentTimeMillis()
+                val fileName = "video_${nowMs}.mp4"
+
+                val boundary = "==FeatheredVideo-${UUID.randomUUID()}=="
+                val prefixBytes = buildMultipartFilePrefixBytes(boundary, fileName, mimeType)
+                val suffixBytes = buildMultipartFileSuffixBytes(boundary, fileName, mimeType, folder, nowMs)
+                val totalLength = calculateMultipartContentLength(prefixBytes, fileSize, suffixBytes)
+
+                val urlString = "$BASE_URL/api/upload"
+                conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    doInput = true
+                    useCaches = false
+                    connectTimeout = 120_000
+                    readTimeout = 900_000
+                    if (totalLength > 0L) {
+                        setFixedLengthStreamingMode(totalLength)
+                    } else {
+                        setChunkedStreamingMode(65536)
                     }
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", USER_AGENT)
                 }
-            } catch (_: Exception) {}
 
-            inputStream = context.contentResolver.openInputStream(uri) ?: return@withContext null
-            val fileName = "video_${System.currentTimeMillis()}.mp4"
-            val mimeType = context.contentResolver.getType(uri) ?: "video/mp4"
+                BufferedOutputStream(conn.outputStream, 65536).use { out ->
+                    out.write(prefixBytes)
 
-            val boundary = "==FeatheredVideo-${UUID.randomUUID()}=="
-            val urlString = "$BASE_URL/api/upload"
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 60000
-                readTimeout = 60000
-                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-                setRequestProperty("User-Agent", USER_AGENT)
+                    val buffer = ByteArray(65536)
+                    var bytesRead: Int
+                    var totalTransferred = 0L
+                    var lastReportedPct = -1f
+                    var lastReportTimeMs = 0L
+
+                    while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                        currentCoroutineContext().ensureActive()
+                        out.write(buffer, 0, bytesRead)
+                        totalTransferred += bytesRead
+                        if (fileSize > 0L && onProgress != null) {
+                            val pct = (totalTransferred.toFloat() / fileSize.toFloat()).coerceIn(0f, 1f)
+                            val now = System.currentTimeMillis()
+                            if (pct >= 1f || pct - lastReportedPct >= 0.005f || now - lastReportTimeMs >= 150L) {
+                                lastReportedPct = pct
+                                lastReportTimeMs = now
+                                onProgress.invoke(pct)
+                            }
+                        }
+                    }
+
+                    out.write(suffixBytes)
+                    out.flush()
+                }
+
+                val responseCode = conn.responseCode
+                if (responseCode in 200..299) {
+                    val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }.trim()
+                    if (text.startsWith("{")) {
+                        val json = JSONObject(text)
+                        val url = extractUploadUrl(json)
+                        if (!url.isNullOrBlank()) return@withContext url
+                    }
+                    android.util.Log.w("MediaUploadHelper", "uploadVideoFromUri($folder) 2xx without url: $text")
+                } else {
+                    val errText = try {
+                        conn.errorStream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } } ?: ""
+                    } catch (_: Exception) { "" }
+                    android.util.Log.e("MediaUploadHelper", "uploadVideoFromUri($folder) HTTP $responseCode (attempt $attempt/$maxAttempts): $errText")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                android.util.Log.e("MediaUploadHelper", "uploadVideoFromUri($folder) failed (attempt $attempt/$maxAttempts): ${t.message}", t)
+            } finally {
+                try { inputStream?.close() } catch (_: Exception) {}
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
 
-            val dos = DataOutputStream(conn.outputStream)
-
-            // file header
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n")
-            dos.writeBytes("Content-Type: $mimeType\r\n\r\n")
-
-            // stream bytes in 64KB chunks
-            val buffer = ByteArray(65536)
-            var bytesRead: Int
-            var totalTransferred = 0L
-
-            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                dos.write(buffer, 0, bytesRead)
-                totalTransferred += bytesRead
-                if (fileSize > 0) {
-                    val pct = (totalTransferred.toFloat() / fileSize.toFloat()).coerceIn(0f, 1f)
-                    onProgress?.invoke(pct)
-                }
+            if (attempt < maxAttempts && currentCoroutineContext().isActive) {
+                delay(2000L)
             }
-            dos.writeBytes("\r\n")
-
-            // filename
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"filename\"\r\n\r\n")
-            dos.writeBytes("$fileName\r\n")
-
-            // type
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"type\"\r\n\r\n")
-            dos.writeBytes("$mimeType\r\n")
-
-            // folder
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"folder\"\r\n\r\n")
-            dos.writeBytes("$folder\r\n")
-
-            // timestamp
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"timestamp\"\r\n\r\n")
-            dos.writeBytes("${System.currentTimeMillis()}\r\n")
-
-            dos.writeBytes("--$boundary--\r\n")
-            dos.flush()
-            dos.close()
-
-            if (conn.responseCode in 200..299) {
-                val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }.trim()
-                if (text.startsWith("{")) {
-                    val json = JSONObject(text)
-                    val url = json.optString("url")
-                    if (url.isNotBlank()) return@withContext url
-                }
-            }
-            conn.disconnect()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        } finally {
-            try { inputStream?.close() } catch (_: Exception) {}
         }
         null
     }
@@ -1737,6 +1836,7 @@ object MediaUploadHelper {
                         url720 = uploadVideoFile(temp720File, "posts/videos/720p") { pct ->
                             onProgress?.invoke("Uploading 720p stream...", 0.45f + (pct * 0.15f))
                         }
+                        try { if (temp720File.exists()) temp720File.delete() } catch (_: Exception) {}
                     } else {
                         android.util.Log.e(
                             "FeatheredCompressor",
@@ -1809,6 +1909,7 @@ object MediaUploadHelper {
                         url1080 = uploadVideoFile(temp1080File, "posts/videos/1080p") { pct ->
                             onProgress?.invoke("Uploading 1080p HD stream...", 0.77f + (pct * 0.12f))
                         }
+                        try { if (temp1080File.exists()) temp1080File.delete() } catch (_: Exception) {}
                     } else {
                         android.util.Log.e(
                             "FeatheredCompressor",
@@ -1829,10 +1930,14 @@ object MediaUploadHelper {
                     onProgress?.invoke("Uploading original video...", 0.90f + (pct * 0.09f))
                 }
             } else {
-                uploadVideoFromUri(context, uri, "posts/videos/original")
+                uploadVideoFromUri(context, uri, "posts/videos/original") { pct ->
+                    onProgress?.invoke("Uploading original video...", 0.90f + (pct * 0.09f))
+                }
             }
-        } catch (e: Exception) {
-            android.util.Log.e("MediaUploadHelper", "Video processing caught error: ${e.message}", e)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            android.util.Log.e("MediaUploadHelper", "Video processing caught error: ${t.message}", t)
         } finally {
             try { sourceTempFile.delete() } catch (_: Exception) {}
             try { temp720File.delete() } catch (_: Exception) {}
@@ -2100,20 +2205,23 @@ object MediaUploadHelper {
             try { retriever.release() } catch (_: Exception) {}
         }
 
+        var storyConn: HttpURLConnection? = null
         try {
             val boundary = "==FeatheredStoryVideo-${UUID.randomUUID()}=="
             val urlString = "$BASE_URL/api/upload"
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            storyConn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 60000
-                readTimeout = 60000
+                doInput = true
+                useCaches = false
+                connectTimeout = 120_000
+                readTimeout = 900_000
                 setChunkedStreamingMode(64 * 1024)
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 setRequestProperty("User-Agent", USER_AGENT)
             }
 
-            val output = conn.outputStream
+            val output = BufferedOutputStream(storyConn.outputStream, 64 * 1024)
 
             // Part 1: thumbnail
             val thumbHeader = "--$boundary\r\n" +
@@ -2129,10 +2237,11 @@ object MediaUploadHelper {
                 "Content-Type: video/mp4\r\n\r\n"
             output.write(videoHeader.toByteArray(Charsets.UTF_8))
 
-            context.contentResolver.openInputStream(videoUri)?.use { input ->
+            context.applicationContext.contentResolver.openInputStream(videoUri)?.use { input ->
                 val buffer = ByteArray(64 * 1024)
                 var bytesRead: Int
                 while (input.read(buffer).also { bytesRead = it } != -1) {
+                    currentCoroutineContext().ensureActive()
                     output.write(buffer, 0, bytesRead)
                 }
             }
@@ -2142,8 +2251,8 @@ object MediaUploadHelper {
             output.flush()
             output.close()
 
-            if (conn.responseCode in 200..299) {
-                val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }.trim()
+            if (storyConn.responseCode in 200..299) {
+                val text = BufferedReader(InputStreamReader(storyConn.inputStream)).use { it.readText() }.trim()
                 if (text.startsWith("{")) {
                     val json = JSONObject(text)
                     val uploaded = json.optJSONObject("uploaded")
@@ -2167,10 +2276,13 @@ object MediaUploadHelper {
                     }
                 }
             }
-            conn.disconnect()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             e.printStackTrace()
             if (e is IllegalArgumentException) throw e
+        } finally {
+            try { storyConn?.disconnect() } catch (_: Exception) {}
         }
         null
     }
@@ -2179,18 +2291,32 @@ object MediaUploadHelper {
      * Upload an audio file for story music to /api/upload
      */
     suspend fun uploadAudioFile(context: Context, uri: Uri): String? = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
         try {
-            val token = UserSessionManager.getAuthToken(context)
+            val appContext = context.applicationContext
+            val token = UserSessionManager.getAuthToken(appContext)
             val url = URL("$BASE_URL/api/upload")
             val boundary = "Boundary-" + UUID.randomUUID().toString()
+            val fileSize = resolveUriFileSize(appContext, uri)
+            val fileName = "audio_${System.currentTimeMillis()}.mp3"
+            val headerBytes = ("--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
+                "Content-Type: audio/mpeg\r\n\r\n").toByteArray(Charsets.UTF_8)
+            val footerBytes = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+            val totalLength = if (fileSize > 0L) headerBytes.size.toLong() + fileSize + footerBytes.size.toLong() else -1L
 
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 doInput = true
                 useCaches = false
-                connectTimeout = 60000
-                readTimeout = 60000
+                connectTimeout = 120_000
+                readTimeout = 600_000
+                if (totalLength > 0L) {
+                    setFixedLengthStreamingMode(totalLength)
+                } else {
+                    setChunkedStreamingMode(65536)
+                }
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 if (!token.isNullOrBlank()) {
                     setRequestProperty("Authorization", "Bearer $token")
@@ -2199,25 +2325,19 @@ object MediaUploadHelper {
                 setRequestProperty("User-Agent", USER_AGENT)
             }
 
-            val fileName = "audio_${System.currentTimeMillis()}.mp3"
-            val output = conn.outputStream
-
-            val header = "--$boundary\r\n" +
-                "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
-                "Content-Type: audio/mpeg\r\n\r\n"
-            output.write(header.toByteArray(Charsets.UTF_8))
-
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                val buffer = ByteArray(32 * 1024)
-                var bytesRead: Int
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    output.write(buffer, 0, bytesRead)
+            BufferedOutputStream(conn.outputStream, 65536).use { output ->
+                output.write(headerBytes)
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(32 * 1024)
+                    var bytesRead: Int
+                    while (input.read(buffer).also { bytesRead = it } != -1) {
+                        currentCoroutineContext().ensureActive()
+                        output.write(buffer, 0, bytesRead)
+                    }
                 }
+                output.write(footerBytes)
+                output.flush()
             }
-            output.write("\r\n".toByteArray(Charsets.UTF_8))
-            output.write("--$boundary--\r\n".toByteArray(Charsets.UTF_8))
-            output.flush()
-            output.close()
 
             if (conn.responseCode in 200..299) {
                 val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }.trim()
@@ -2232,9 +2352,12 @@ object MediaUploadHelper {
                     }
                 }
             }
-            conn.disconnect()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             e.printStackTrace()
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
         null
     }

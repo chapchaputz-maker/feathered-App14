@@ -77,31 +77,12 @@ class MainActivity : ComponentActivity() {
             defaultHandler?.uncaughtException(thread, throwable)
         }
         FcmTokenManager.createNotificationChannel(this)
-        verifyFcmTokenInDebug()
         ThemePreferences.init(this)
         enableEdgeToEdge()
         setContent {
             FeatheredTheme {
                 FeatheredApp()
             }
-        }
-    }
-
-    private fun verifyFcmTokenInDebug() {
-        if (!BuildConfig.DEBUG) return
-        try {
-            FirebaseMessaging.getInstance().token
-                .addOnCompleteListener { task ->
-                    if (task.isSuccessful) {
-                        val token = task.result
-                        Log.d("FCM_DEBUG", "FCM Token: $token")
-                        Toast.makeText(this, "FCM Token: $token", Toast.LENGTH_LONG).show()
-                    } else {
-                        Log.e("FCM_DEBUG", "Fetching FCM registration token failed", task.exception)
-                    }
-                }
-        } catch (t: Throwable) {
-            Log.e("FCM_DEBUG", "Error fetching FCM registration token", t)
         }
     }
 }
@@ -263,8 +244,10 @@ fun FeatheredApp(
                             onOpenDiscussions = { uiState.currentAudioTrack?.let { viewModel.openSongDiscussions(it) } },
                             onOpenShare = { uiState.currentAudioTrack?.let { viewModel.openShareTrack(it) } },
                             onArtistClick = { artistId ->
-                                val targetUser = uiState.users.find { it.id == artistId }
-                                if (targetUser != null) viewModel.openUserProfile(targetUser)
+                                if (artistId > 0L) {
+                                    viewModel.setPlayerExpanded(false)
+                                    viewModel.openUserProfileById(artistId, tab = "Music")
+                                }
                             }
                         )
                     }
@@ -378,6 +361,7 @@ fun FeatheredApp(
                         onDeletePost = { viewModel.deletePost(it) },
                         onEditPost = { id, text -> viewModel.editPost(id, text) },
                         onHidePost = { viewModel.hidePost(it) },
+                        onReportPost = { id, reason -> viewModel.reportPost(id, reason) },
                         onPushMore = { viewModel.pushMore(it) },
                         pushedPosts = uiState.pushedPosts,
                         onPlayMusic = { song ->
@@ -535,12 +519,38 @@ fun FeatheredApp(
                         allReels = uiState.reels,
                         allStories = uiState.stories,
                         allProducts = uiState.products,
+                        allSongs = uiState.songs,
+                        currentAudioTrack = uiState.currentAudioTrack,
+                        isPlayingAudio = uiState.isPlayingAudio,
+                        likedTrackKeys = uiState.likedTrackKeys,
+                        trackPlays = uiState.trackPlays,
+                        onPlaySong = { song ->
+                            viewModel.playTrack(
+                                AudioTrack(
+                                    id = song.id,
+                                    title = song.title,
+                                    artist = song.artist,
+                                    duration = song.durationSeconds,
+                                    url = song.audioUrl,
+                                    uploaderId = song.uploaderId,
+                                    cover = song.cover,
+                                    type = "music",
+                                    isVerified = song.isVerified,
+                                    likesCount = song.stats.likes
+                                )
+                            )
+                        },
+                        onToggleLikeSong = { songId -> viewModel.toggleLikeTrack(songId) },
+                        onDeleteSong = { songId -> viewModel.deleteUploadedSong(songId) },
                         onLikePost = { viewModel.toggleLikePost(it) },
                         onReactPost = { postId, reaction -> viewModel.reactToPost(postId, reaction) },
+                        onReactPostItem = { post, reaction -> viewModel.reactToPost(post, reaction) },
                         onCommentPost = { viewModel.setSelectedPostForComments(it) },
                         onSavePost = { viewModel.toggleSavePost(it) },
                         onSharePost = { viewModel.sharePost(it) },
+                        onSharePostItem = { post -> viewModel.sharePost(post) },
                         onOpenProduct = { product -> viewModel.setSelectedProductForDetail(product) },
+                        onDeleteProduct = { productId -> viewModel.deleteProductListing(productId) },
                         onUpdateUserDetails = { bio, work, edu, loc, web ->
                             viewModel.updateUserDetails(bio, work, edu, loc, web)
                         },
@@ -565,6 +575,7 @@ fun FeatheredApp(
                         onToggleModeratorRole = { viewModel.toggleModeratorRole(it) },
                         onDeletePost = { viewModel.deletePost(it) },
                         onEditPost = { id, text -> viewModel.editPost(id, text) },
+                        onReportPost = { id, reason -> viewModel.reportPost(id, reason) },
                         onPushMore = { viewModel.pushMore(it) },
                         pushedPosts = uiState.pushedPosts,
                         onOpenVideo = { post -> viewModel.openVideoReel(post) },
@@ -663,6 +674,7 @@ fun FeatheredApp(
                         onDeletePost = { viewModel.deletePost(it) },
                         onEditPost = { id, text -> viewModel.editPost(id, text) },
                         onHidePost = { viewModel.hidePost(it) },
+                        onReportPost = { id, reason -> viewModel.reportPost(id, reason) },
                         onLikeComment = { postId, commentId -> viewModel.likeComment(postId, commentId) },
                         onRequestAuth = { viewModel.openAuth("login") },
                         onBack = { viewModel.setScreen(Screen.FEED) },
@@ -760,8 +772,7 @@ fun FeatheredApp(
                         },
                         onDeleteUploadedSong = { viewModel.deleteUploadedSong(it) },
                         onProfileClick = { userId ->
-                            val target = uiState.users.find { it.id == userId }
-                            if (target != null) viewModel.openUserProfile(target)
+                            viewModel.openUserProfileById(userId, tab = "Music")
                         },
                         onBack = { viewModel.setScreen(Screen.FEED) },
                         modifier = screenModifier
@@ -1050,13 +1061,13 @@ fun FeatheredApp(
                 viewModel.openUserProfile(author)
             },
             onLikePost = {
-                viewModel.toggleLikePost(selectedPost.id)
+                viewModel.reactToPost(selectedPost, "like")
             },
             onReactPost = { reactionType ->
-                viewModel.reactToPost(selectedPost.id, reactionType)
+                viewModel.reactToPost(selectedPost, reactionType)
             },
             onSharePost = {
-                viewModel.sharePost(selectedPost.id)
+                viewModel.sharePost(selectedPost)
             },
             onSavePost = {
                 viewModel.toggleSavePost(selectedPost.id)
@@ -1107,7 +1118,8 @@ fun FeatheredApp(
                 onReact = { reaction -> viewModel.reactToPost(selectedPost.id, reaction) },
                 onComment = { commentsGalleryState = null },
                 onShare = { viewModel.sharePost(selectedPost.id) },
-                onSave = { viewModel.toggleSavePost(selectedPost.id) }
+                onSave = { viewModel.toggleSavePost(selectedPost.id) },
+                onReportPost = { id, reason -> viewModel.reportPost(id, reason) }
             )
         }
     }
@@ -1118,6 +1130,10 @@ fun FeatheredApp(
             onDismiss = { viewModel.setSelectedProductForDetail(null) },
             onContactSeller = { seller ->
                 viewModel.startConversationWithUser(seller, uiState.selectedProductForDetail)
+            },
+            onSellerClick = { seller ->
+                viewModel.setSelectedProductForDetail(null)
+                viewModel.openUserProfileById(seller.id, tab = "Market", fallbackUser = seller)
             }
         )
     }

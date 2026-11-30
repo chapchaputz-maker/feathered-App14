@@ -503,45 +503,28 @@ fun MediaPreviewModal(
                 }
             }
 
-            // Header Bar: Counter & Close Button
+            // Header Bar: Close Button on top-left (no X/Y counter label)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Counter badge: e.g. "1 / 4"
-                Surface(
-                    color = Color.Black.copy(alpha = 0.5f),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text(
-                        text = "${pagerState.currentPage + 1} / ${media.size}",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
-                }
-
                 // Close Button ✕
                 IconButton(
                     onClick = onDismiss,
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.5f))
+                        .size(48.dp)
                         .testTag("media_preview_close")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Close preview",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(44.dp)
                     )
                 }
             }

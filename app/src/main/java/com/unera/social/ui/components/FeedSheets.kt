@@ -1,7 +1,14 @@
 package com.unera.social.ui.components
 
+import android.app.DownloadManager
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import coil.compose.AsyncImage
@@ -55,8 +62,13 @@ import com.unera.social.model.NotificationPostMode
 import com.unera.social.model.NotificationPostTarget
 import com.unera.social.model.Song
 import com.unera.social.ui.screens.WebPostCard
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -76,6 +88,10 @@ import androidx.compose.material.icons.automirrored.filled.Reply
 import com.unera.social.ui.theme.AppColors
 import com.unera.social.ui.theme.InterFontFamily
 import kotlinx.coroutines.delay
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 private fun formatCount(count: Int): String {
     return when {
@@ -104,6 +120,117 @@ fun getReactionEmoji(type: String): String {
     return REACTION_EMOJIS.find { it.first == type }?.second ?: "👍"
 }
 
+private fun inferImageExtensionAndMime(imageUrl: String, contentType: String?): Pair<String, String> {
+    val ct = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+    val urlLower = imageUrl.substringBefore('?').lowercase()
+    return when {
+        ct == "image/png" || urlLower.endsWith(".png") -> "png" to "image/png"
+        ct == "image/webp" || urlLower.endsWith(".webp") -> "webp" to "image/webp"
+        ct == "image/gif" || urlLower.endsWith(".gif") -> "gif" to "image/gif"
+        else -> "jpg" to "image/jpeg"
+    }
+}
+
+private suspend fun saveImageToPhoneGallery(context: Context, imageUrl: String): Result<String> = withContext(Dispatchers.IO) {
+    val cleanUrl = imageUrl.trim()
+    if (cleanUrl.isBlank()) {
+        return@withContext Result.failure(IllegalArgumentException("Image link unavailable"))
+    }
+    try {
+        var connection: HttpURLConnection? = null
+        var detectedContentType: String? = null
+        val inputStream: InputStream = when {
+            cleanUrl.startsWith("data:image/", ignoreCase = true) && cleanUrl.contains(",") -> {
+                val header = cleanUrl.substringBefore(",")
+                detectedContentType = header.substringAfter("data:").substringBefore(";")
+                val base64Data = cleanUrl.substringAfter(",")
+                ByteArrayInputStream(Base64.decode(base64Data, Base64.DEFAULT))
+            }
+            cleanUrl.startsWith("content://") || cleanUrl.startsWith("file://") -> {
+                val uri = Uri.parse(cleanUrl)
+                detectedContentType = context.contentResolver.getType(uri)
+                context.contentResolver.openInputStream(uri)
+                    ?: return@withContext Result.failure(IllegalStateException("Unable to read image"))
+            }
+            else -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                    (cleanUrl.startsWith("http://", true) || cleanUrl.startsWith("https://", true))
+                ) {
+                    val (ext, mime) = inferImageExtensionAndMime(cleanUrl, null)
+                    val fileName = "Feathered_${System.currentTimeMillis()}.$ext"
+                    val req = DownloadManager.Request(Uri.parse(cleanUrl))
+                        .setTitle(fileName)
+                        .setDescription("Saving picture to your phone")
+                        .setMimeType(mime)
+                        .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        .setDestinationInExternalPublicDir(Environment.DIRECTORY_PICTURES, "Feathered/$fileName")
+                        .setAllowedOverMetered(true)
+                        .setAllowedOverRoaming(true)
+                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    dm.enqueue(req)
+                    return@withContext Result.success(fileName)
+                }
+                val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    setRequestProperty("User-Agent", "FeatheredAndroid/1.0 (Linux; Android)")
+                }
+                connection = conn
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    return@withContext Result.failure(IllegalStateException("Download failed ($code)"))
+                }
+                detectedContentType = conn.contentType
+                conn.inputStream
+            }
+        }
+
+        val (ext, mimeType) = inferImageExtensionAndMime(cleanUrl, detectedContentType)
+        val fileName = "Feathered_${System.currentTimeMillis()}.$ext"
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Feathered")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val imageUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: run {
+                inputStream.close()
+                connection?.disconnect()
+                return@withContext Result.failure(IllegalStateException("Could not create gallery file"))
+            }
+
+        try {
+            resolver.openOutputStream(imageUri)?.use { out ->
+                inputStream.use { input ->
+                    input.copyTo(out)
+                }
+            } ?: throw IllegalStateException("Could not open gallery output stream")
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                resolver.update(imageUri, doneValues, null, null)
+            }
+            connection?.disconnect()
+            Result.success(fileName)
+        } catch (e: Exception) {
+            resolver.delete(imageUri, null, null)
+            connection?.disconnect()
+            Result.failure(e)
+        }
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+}
+
 /**
  * Fullscreen Gallery Viewer matching web GalleryViewer
  */
@@ -118,16 +245,21 @@ fun GalleryViewerDialog(
     onComment: () -> Unit,
     onShare: () -> Unit,
     onSave: () -> Unit,
-    onReact: ((String) -> Unit)? = null
+    onReact: ((String) -> Unit)? = null,
+    onReportPost: ((Long, String) -> Unit)? = null
 ) {
     if (images.isEmpty()) return
 
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val safeInitialIndex = initialIndex.coerceIn(0, images.size - 1)
     val pagerState = rememberPagerState(
         initialPage = safeInitialIndex,
         pageCount = { images.size }
     )
     var showReactionDock by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var isSavingImage by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -140,36 +272,142 @@ fun GalleryViewerDialog(
                 .testTag("gallery_viewer_dialog")
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Header Bar - Solid Opaque (#0B1120)
+                // Header Bar - Solid Opaque (#0B1120): Story-style unshaded X on left (sized to match 3-dot stack), Vertical 3 bold dots on right
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
                         .background(Color(0xFF0B1120))
-                        .padding(horizontal = 16.dp),
+                        .statusBarsPadding()
+                        .height(58.dp)
+                        .padding(horizontal = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "${pagerState.currentPage + 1}/${images.size}",
-                        color = Color(0xFFF8FAFC),
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
+                    // Left: Close (X) designed like Stories (no shade, visually matching the 26dp 3-dot stack inside 48dp target)
                     IconButton(
                         onClick = onDismiss,
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF1E293B))
+                            .size(48.dp)
+                            .testTag("gallery_close_btn")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Close",
-                            tint = Color(0xFFCBD5E1),
-                            modifier = Modifier.size(18.dp)
+                            tint = Color.White,
+                            modifier = Modifier.size(44.dp)
                         )
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    // Right: Vertical Three White Bold Dots Menu (Save & Report Post)
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { showMoreMenu = true }
+                                .testTag("gallery_more_menu_btn"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                repeat(3) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White)
+                                    )
+                                }
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false },
+                            containerColor = Color(0xFF18181B),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Download,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = if (isSavingImage) "Saving..." else "Save",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                },
+                                enabled = !isSavingImage,
+                                onClick = {
+                                    showMoreMenu = false
+                                    val targetUrl = images.getOrNull(pagerState.currentPage).orEmpty()
+                                    isSavingImage = true
+                                    Toast.makeText(context, "Saving picture to your phone...", Toast.LENGTH_SHORT).show()
+                                    coroutineScope.launch {
+                                        val result = saveImageToPhoneGallery(context, targetUrl)
+                                        isSavingImage = false
+                                        result.onSuccess {
+                                            Toast.makeText(context, "Picture saved to your phone!", Toast.LENGTH_SHORT).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: "Could not save picture",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.testTag("gallery_menu_save")
+                            )
+
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Flag,
+                                            contentDescription = null,
+                                            tint = Color(0xFFFBBF24),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "Report Post",
+                                            color = Color(0xFFFBBF24),
+                                            fontSize = 14.sp,
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    onReportPost?.invoke(post.id, "Inappropriate content")
+                                    Toast.makeText(
+                                        context,
+                                        "Thank you. This report has been submitted to moderators.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                },
+                                modifier = Modifier.testTag("gallery_menu_report")
+                            )
+                        }
                     }
                 }
 
@@ -989,6 +1227,24 @@ fun DiscussionsSheetDialog(
     var expandedCommentIds by remember { mutableStateOf(setOf<Long>()) }
     var showEmojiPicker by remember { mutableStateOf(false) }
     var selectedCommentForActions by remember { mutableStateOf<Comment?>(null) }
+    var isActionLoading by remember { mutableStateOf(false) }
+    var actionLoaderJob by remember { mutableStateOf<Job?>(null) }
+    val commentInputFocusRequester = remember { FocusRequester() }
+    DisposableEffect(Unit) {
+        onDispose { actionLoaderJob?.cancel() }
+    }
+    fun runWithCommentActionLoader(action: () -> Unit) {
+        actionLoaderJob?.cancel()
+        actionLoaderJob = coroutineScope.launch {
+            isActionLoading = true
+            try {
+                delay(200)
+                action()
+            } finally {
+                isActionLoading = false
+            }
+        }
+    }
     val scrollController = LocalScrollRestoration.current
     val savedCommentPosition = remember(post.id) { scrollController.getSavedListPosition("COMMENTS_${post.id}") }
     val listState = rememberRestoredLazyListState(key = "COMMENTS_${post.id}")
@@ -1389,7 +1645,6 @@ fun DiscussionsSheetDialog(
                         }
                     } else {
                         items(liveComments, key = { it.id }) { comment ->
-                            val canDeleteComment = currentUser.role in listOf("admin", "moderator") || comment.author.id == currentUser.id
                             val isExpanded = expandedCommentIds.contains(comment.id)
                             val itemType = when {
                                 post.postType == "group_post" || post.groupId != null -> "group_post"
@@ -1402,7 +1657,6 @@ fun DiscussionsSheetDialog(
                             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
                                 CommentItemRow(
                                     comment = comment,
-                                    canDelete = canDeleteComment,
                                     isExpanded = isExpanded,
                                     isHighlighted = highlightedCommentId == comment.id,
                                     onToggleExpand = {
@@ -1439,8 +1693,11 @@ fun DiscussionsSheetDialog(
                                         onLikeComment(comment.id)
                                     },
                                     onReply = {
-                                        replyingToComment = comment
-                                        replyingToAuthor = comment.author.name
+                                        runWithCommentActionLoader {
+                                            replyingToComment = comment
+                                            replyingToAuthor = comment.author.name
+                                            runCatching { commentInputFocusRequester.requestFocus() }
+                                        }
                                     },
                                     onLikeReply = { reply ->
                                         liveComments = liveComments.map { p ->
@@ -1460,25 +1717,17 @@ fun DiscussionsSheetDialog(
                                         onLikeComment(reply.id)
                                     },
                                     onReplyToUser = { _, targetName ->
-                                        replyingToComment = comment
-                                        replyingToAuthor = targetName
-                                    },
-                                    onToggleHide = {
-                                        val newHidden = !comment.isHidden
-                                        liveComments = liveComments.map { if (it.id == comment.id) it.copy(isHidden = newHidden) else it }
-                                        coroutineScope.launch {
-                                            FeedInteractionApiService.hideComment(itemType, comment.id, currentUser.id, post.id, if (newHidden) "hide" else "unhide")
+                                        runWithCommentActionLoader {
+                                            replyingToComment = comment
+                                            replyingToAuthor = targetName
+                                            runCatching { commentInputFocusRequester.requestFocus() }
                                         }
-                                        onToggleHideComment?.invoke(comment.id, newHidden)
                                     },
-                                    onDelete = {
-                                        liveComments = liveComments.filter { it.id != comment.id }
-                                        coroutineScope.launch {
-                                            FeedInteractionApiService.deleteComment(itemType, comment.id, currentUser.id, post.id)
+                                    onMoreOptions = {
+                                        runWithCommentActionLoader {
+                                            selectedCommentForActions = comment
                                         }
-                                        onDeleteComment?.invoke(comment.id)
                                     },
-                                    onMoreOptions = { selectedCommentForActions = comment },
                                     onUserClick = { onProfileClick?.invoke(comment.author) },
                                     allUsers = allUsers,
                                     currentUser = currentUser
@@ -1648,6 +1897,7 @@ fun DiscussionsSheetDialog(
                         shape = RoundedCornerShape(24.dp),
                         modifier = Modifier
                             .weight(1f)
+                            .focusRequester(commentInputFocusRequester)
                             .padding(horizontal = 6.dp),
                         singleLine = true
                     )
@@ -1740,6 +1990,8 @@ fun DiscussionsSheetDialog(
                     }
                 }
             }
+
+            CommentActionLoaderOverlay(visible = isActionLoading)
         }
 
         // Comment Action Modal
@@ -1824,6 +2076,24 @@ fun ReelCommentsBottomSheetDialog(
     var expandedCommentIds by remember { mutableStateOf(setOf<Long>()) }
     var showEmojiPicker by remember { mutableStateOf(false) }
     var selectedCommentForActions by remember { mutableStateOf<Comment?>(null) }
+    var isActionLoading by remember { mutableStateOf(false) }
+    var actionLoaderJob by remember { mutableStateOf<Job?>(null) }
+    val commentInputFocusRequester = remember { FocusRequester() }
+    DisposableEffect(Unit) {
+        onDispose { actionLoaderJob?.cancel() }
+    }
+    fun runWithCommentActionLoader(action: () -> Unit) {
+        actionLoaderJob?.cancel()
+        actionLoaderJob = coroutineScope.launch {
+            isActionLoading = true
+            try {
+                delay(200)
+                action()
+            } finally {
+                isActionLoading = false
+            }
+        }
+    }
     val listState = rememberLazyListState()
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -1985,14 +2255,12 @@ fun ReelCommentsBottomSheetDialog(
                             }
                         } else {
                             items(liveComments, key = { it.id }) { comment ->
-                                val canDeleteComment = currentUser.role in listOf("admin", "moderator") || comment.author.id == currentUser.id
                                 val isExpanded = expandedCommentIds.contains(comment.id)
                                 val itemType = "post"
 
                                 Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
                                     CommentItemRow(
                                         comment = comment,
-                                        canDelete = canDeleteComment,
                                         isExpanded = isExpanded,
                                         onToggleExpand = {
                                             expandedCommentIds = if (isExpanded) {
@@ -2028,8 +2296,11 @@ fun ReelCommentsBottomSheetDialog(
                                             onLikeComment(comment.id)
                                         },
                                         onReply = {
-                                            replyingToComment = comment
-                                            replyingToAuthor = comment.author.name
+                                            runWithCommentActionLoader {
+                                                replyingToComment = comment
+                                                replyingToAuthor = comment.author.name
+                                                runCatching { commentInputFocusRequester.requestFocus() }
+                                            }
                                         },
                                         onLikeReply = { reply ->
                                             liveComments = liveComments.map { p ->
@@ -2049,25 +2320,17 @@ fun ReelCommentsBottomSheetDialog(
                                             onLikeComment(reply.id)
                                         },
                                         onReplyToUser = { _, targetName ->
-                                            replyingToComment = comment
-                                            replyingToAuthor = targetName
-                                        },
-                                        onToggleHide = {
-                                            val newHidden = !comment.isHidden
-                                            liveComments = liveComments.map { if (it.id == comment.id) it.copy(isHidden = newHidden) else it }
-                                            coroutineScope.launch {
-                                                FeedInteractionApiService.hideComment(itemType, comment.id, currentUser.id, post.id, if (newHidden) "hide" else "unhide")
+                                            runWithCommentActionLoader {
+                                                replyingToComment = comment
+                                                replyingToAuthor = targetName
+                                                runCatching { commentInputFocusRequester.requestFocus() }
                                             }
-                                            onToggleHideComment?.invoke(comment.id, newHidden)
                                         },
-                                        onDelete = {
-                                            liveComments = liveComments.filter { it.id != comment.id }
-                                            coroutineScope.launch {
-                                                FeedInteractionApiService.deleteComment(itemType, comment.id, currentUser.id, post.id)
+                                        onMoreOptions = {
+                                            runWithCommentActionLoader {
+                                                selectedCommentForActions = comment
                                             }
-                                            onDeleteComment?.invoke(comment.id)
                                         },
-                                        onMoreOptions = { selectedCommentForActions = comment },
                                         onUserClick = { onProfileClick?.invoke(comment.author) },
                                         allUsers = allUsers,
                                         currentUser = currentUser
@@ -2242,6 +2505,7 @@ fun ReelCommentsBottomSheetDialog(
                             shape = RoundedCornerShape(24.dp),
                             modifier = Modifier
                                 .weight(1f)
+                                .focusRequester(commentInputFocusRequester)
                                 .padding(horizontal = 4.dp),
                             singleLine = true
                         )
@@ -2332,6 +2596,8 @@ fun ReelCommentsBottomSheetDialog(
                     }
                 }
             }
+
+            CommentActionLoaderOverlay(visible = isActionLoading)
         }
 
         // Comment Action Modal
@@ -2383,7 +2649,6 @@ fun ReelCommentsBottomSheetDialog(
 @Composable
 private fun CommentItemRow(
     comment: Comment,
-    canDelete: Boolean = false,
     isExpanded: Boolean = false,
     onToggleExpand: () -> Unit = {},
     onLike: () -> Unit,
@@ -2391,8 +2656,6 @@ private fun CommentItemRow(
     onReply: () -> Unit,
     onLikeReply: (Comment) -> Unit = {},
     onReplyToUser: (Comment, String) -> Unit = { _, _ -> },
-    onToggleHide: (() -> Unit)? = null,
-    onDelete: (() -> Unit)? = null,
     onMoreOptions: (() -> Unit)? = null,
     onUserClick: (() -> Unit)? = null,
     allUsers: List<User> = emptyList(),
@@ -2419,11 +2682,7 @@ private fun CommentItemRow(
     }
 
     val threadLineColor = if (AppColors.isLight) AppColors.borderStrong else Color(0xFF334155)
-    val bubbleBg = if (isHighlighted) {
-        if (AppColors.isLight) AppColors.bgBlueTint else Color(0xFF1A2E4D)
-    } else {
-        if (AppColors.isLight) AppColors.bgInput else Color(0xFF162137)
-    }
+    val bubbleBg = commentBubbleBackgroundColor(isHighlighted = isHighlighted)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -2507,13 +2766,15 @@ private fun CommentItemRow(
                             if (onMoreOptions != null) {
                                 IconButton(
                                     onClick = onMoreOptions,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .testTag("comment_more_options_${comment.id}")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.MoreHoriz,
                                         contentDescription = "Options",
                                         tint = AppColors.textSecondary,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
@@ -2614,41 +2875,6 @@ private fun CommentItemRow(
                             .align(Alignment.CenterVertically)
                             .clickable(onClick = onReply)
                     )
-
-                    if (onToggleHide != null) {
-                        Text(
-                            text = if (comment.isHidden) "Unhide" else "Hide",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (comment.isHidden) (if (AppColors.isLight) AppColors.primaryBlue else Color(0xFF38BDF8)) else AppColors.textSecondary,
-                            modifier = Modifier
-                                .align(Alignment.CenterVertically)
-                                .clickable(onClick = onToggleHide)
-                        )
-                    }
-
-                    if (canDelete && onDelete != null) {
-                        Text(
-                            text = "Delete",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFEF4444),
-                            modifier = Modifier
-                                .align(Alignment.CenterVertically)
-                                .clickable(onClick = onDelete)
-                        )
-                    }
-
-                    if (onMoreOptions != null) {
-                        Text(
-                            text = "Options",
-                            fontSize = 12.sp,
-                            color = AppColors.textMuted,
-                            modifier = Modifier
-                                .align(Alignment.CenterVertically)
-                                .clickable(onClick = onMoreOptions)
-                        )
-                    }
 
                     if (comment.likesCount > 0) {
                         Row(
@@ -2866,7 +3092,7 @@ private fun CompactReplyItem(
     val isLongReply = cleanText.length > 50 || cleanText.contains("\n") || hasOverflow
 
     val threadLineColor = if (AppColors.isLight) AppColors.borderStrong else Color(0xFF334155)
-    val replyBubbleBg = if (AppColors.isLight) AppColors.bgInput else Color(0xFF162137)
+    val replyBubbleBg = commentBubbleBackgroundColor()
 
     Row(
         modifier = Modifier

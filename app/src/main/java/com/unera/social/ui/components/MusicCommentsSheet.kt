@@ -29,8 +29,14 @@ import coil.compose.AsyncImage
 import com.unera.social.model.AudioTrack
 import com.unera.social.model.SongComment
 import com.unera.social.model.User
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import com.unera.social.ui.theme.AppColors
 import com.unera.social.ui.theme.InterFontFamily
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -49,8 +55,27 @@ fun MusicCommentsSheet(
 ) {
     if (track == null) return
 
+    val coroutineScope = rememberCoroutineScope()
     var inputText by remember { mutableStateOf("") }
     var selectedCommentForActions by remember { mutableStateOf<SongComment?>(null) }
+    var isActionLoading by remember { mutableStateOf(false) }
+    var actionLoaderJob by remember { mutableStateOf<Job?>(null) }
+    val commentInputFocusRequester = remember { FocusRequester() }
+    DisposableEffect(Unit) {
+        onDispose { actionLoaderJob?.cancel() }
+    }
+    fun runWithCommentActionLoader(action: () -> Unit) {
+        actionLoaderJob?.cancel()
+        actionLoaderJob = coroutineScope.launch {
+            isActionLoading = true
+            try {
+                delay(200)
+                action()
+            } finally {
+                isActionLoading = false
+            }
+        }
+    }
 
     Dialog(
         onDismissRequest = onClose,
@@ -232,11 +257,11 @@ fun MusicCommentsSheet(
                                     // Comment bubble
                                     Column(modifier = Modifier.weight(1f)) {
                                         Surface(
-                                            color = if (comment.isHidden) AppColors.bgCardElevated.copy(alpha = 0.6f) else AppColors.bgCard,
+                                            color = if (comment.isHidden) commentBubbleBackgroundColor().copy(alpha = 0.65f) else commentBubbleBackgroundColor(),
                                             shape = RoundedCornerShape(16.dp),
                                             border = androidx.compose.foundation.BorderStroke(
                                                 1.dp,
-                                                if (comment.isHidden) Color(0xFFF59E0B).copy(alpha = 0.45f) else AppColors.border
+                                                if (comment.isHidden) Color(0xFFF59E0B).copy(alpha = 0.45f) else AppColors.border.copy(alpha = 0.45f)
                                             ),
                                             modifier = Modifier.fillMaxWidth()
                                         ) {
@@ -281,14 +306,20 @@ fun MusicCommentsSheet(
                                                             )
                                                         }
                                                         IconButton(
-                                                            onClick = { selectedCommentForActions = comment },
-                                                            modifier = Modifier.size(24.dp)
+                                                            onClick = {
+                                                                runWithCommentActionLoader {
+                                                                    selectedCommentForActions = comment
+                                                                }
+                                                            },
+                                                            modifier = Modifier
+                                                                .size(28.dp)
+                                                                .testTag("music_comment_more_options_${comment.id}")
                                                         ) {
                                                             Icon(
                                                                 imageVector = Icons.Default.MoreHoriz,
                                                                 contentDescription = "Options",
                                                                 tint = AppColors.textSecondary,
-                                                                modifier = Modifier.size(16.dp)
+                                                                modifier = Modifier.size(18.dp)
                                                             )
                                                         }
                                                     }
@@ -327,7 +358,10 @@ fun MusicCommentsSheet(
                                                 fontFamily = InterFontFamily,
                                                 fontWeight = FontWeight.Medium,
                                                 modifier = Modifier.clickable {
-                                                    inputText = "@${comment.userName} "
+                                                    runWithCommentActionLoader {
+                                                        inputText = "@${comment.userName} "
+                                                        runCatching { commentInputFocusRequester.requestFocus() }
+                                                    }
                                                 }
                                             )
                                             if (comment.likesCount > 0) {
@@ -375,6 +409,7 @@ fun MusicCommentsSheet(
                                 ),
                                 modifier = Modifier
                                     .weight(1f)
+                                    .focusRequester(commentInputFocusRequester)
                                     .testTag("comment_input_field"),
                                 singleLine = true
                             )
@@ -402,6 +437,8 @@ fun MusicCommentsSheet(
                     }
                 }
             }
+
+            CommentActionLoaderOverlay(visible = isActionLoading)
         }
     }
 
@@ -422,6 +459,7 @@ fun MusicCommentsSheet(
             },
             onReply = { comment ->
                 inputText = "@${comment.userName} "
+                runCatching { commentInputFocusRequester.requestFocus() }
             }
         )
     }

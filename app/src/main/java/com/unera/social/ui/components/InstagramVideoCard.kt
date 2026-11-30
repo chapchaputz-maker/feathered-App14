@@ -57,8 +57,12 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.unera.social.model.*
 import com.unera.social.ui.screens.VideoItem
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import com.unera.social.ui.theme.AppColors
 import com.unera.social.ui.theme.InterFontFamily
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -1417,8 +1421,29 @@ fun VideoDiscussionModal(
     onAddComment: (String) -> Unit,
     onDeleteComment: (Long) -> Unit
 ) {
+    val coroutineScope = rememberCoroutineScope()
     var commentText by remember { mutableStateOf("") }
     var replyingToUser by remember { mutableStateOf<String?>(null) }
+    var selectedCommentForActions by remember { mutableStateOf<Comment?>(null) }
+    var hiddenCommentIds by remember { mutableStateOf(setOf<Long>()) }
+    var isActionLoading by remember { mutableStateOf(false) }
+    var actionLoaderJob by remember { mutableStateOf<Job?>(null) }
+    val commentInputFocusRequester = remember { FocusRequester() }
+    DisposableEffect(Unit) {
+        onDispose { actionLoaderJob?.cancel() }
+    }
+    fun runWithCommentActionLoader(action: () -> Unit) {
+        actionLoaderJob?.cancel()
+        actionLoaderJob = coroutineScope.launch {
+            isActionLoading = true
+            try {
+                delay(200)
+                action()
+            } finally {
+                isActionLoading = false
+            }
+        }
+    }
     val quickEmojis = listOf("❤️", "🙌", "🔥", "👏", "😍", "😂", "😮", "💯")
 
     Dialog(
@@ -1544,7 +1569,7 @@ fun VideoDiscussionModal(
                             items(comments, key = { it.id }) { comment ->
                                 var commentLiked by remember { mutableStateOf(comment.isLiked) }
                                 var commentLikesCount by remember { mutableIntStateOf(comment.likesCount) }
-                                var isHidden by remember { mutableStateOf(false) }
+                                val isHidden = comment.isHidden || hiddenCommentIds.contains(comment.id)
 
                                 Row(
                                     modifier = Modifier
@@ -1565,56 +1590,95 @@ fun VideoDiscussionModal(
                                     )
 
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = comment.author.name,
-                                                fontFamily = InterFontFamily,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 13.5.sp,
-                                                color = AppColors.textPrimary
-                                            )
-                                            Text(
-                                                text = comment.timestamp,
-                                                fontFamily = InterFontFamily,
-                                                fontWeight = FontWeight.Normal,
-                                                fontSize = 11.5.sp,
-                                                color = AppColors.textMuted
-                                            )
-                                            if (isHidden) {
-                                                Surface(
-                                                    color = Color(0xFFF59E0B).copy(alpha = 0.2f),
-                                                    shape = RoundedCornerShape(4.dp)
-                                                ) {
-                                                    Text(
-                                                        text = "Hidden",
-                                                        fontFamily = InterFontFamily,
-                                                        fontSize = 10.sp,
-                                                        color = if (AppColors.isLight) Color(0xFFB45309) else Color(0xFFFBBF24),
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                                    )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(commentBubbleBackgroundColor())
+                                                .clickable {
+                                                    runWithCommentActionLoader {
+                                                        selectedCommentForActions = comment.copy(isHidden = isHidden)
+                                                    }
                                                 }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                        ) {
+                                            Column {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    ) {
+                                                        Text(
+                                                            text = comment.author.name,
+                                                            fontFamily = InterFontFamily,
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 13.5.sp,
+                                                            color = AppColors.textPrimary
+                                                        )
+                                                        Text(
+                                                            text = comment.timestamp,
+                                                            fontFamily = InterFontFamily,
+                                                            fontWeight = FontWeight.Normal,
+                                                            fontSize = 11.5.sp,
+                                                            color = AppColors.textMuted
+                                                        )
+                                                        if (isHidden) {
+                                                            Surface(
+                                                                color = Color(0xFFF59E0B).copy(alpha = 0.2f),
+                                                                shape = RoundedCornerShape(4.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = "Hidden",
+                                                                    fontFamily = InterFontFamily,
+                                                                    fontSize = 10.sp,
+                                                                    color = if (AppColors.isLight) Color(0xFFB45309) else Color(0xFFFBBF24),
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+
+                                                    IconButton(
+                                                        onClick = {
+                                                            runWithCommentActionLoader {
+                                                                selectedCommentForActions = comment.copy(isHidden = isHidden)
+                                                            }
+                                                        },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.MoreHoriz,
+                                                            contentDescription = "Options",
+                                                            tint = AppColors.textSecondary,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+
+                                                Spacer(modifier = Modifier.height(2.dp))
+
+                                                Text(
+                                                    text = comment.text,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Normal,
+                                                    fontSize = 13.5.sp,
+                                                    color = AppColors.textBody,
+                                                    lineHeight = 18.sp
+                                                )
                                             }
                                         }
 
-                                        Spacer(modifier = Modifier.height(2.dp))
-
-                                        Text(
-                                            text = comment.text,
-                                            fontFamily = InterFontFamily,
-                                            fontWeight = FontWeight.Normal,
-                                            fontSize = 13.5.sp,
-                                            color = AppColors.textBody,
-                                            lineHeight = 18.sp
-                                        )
-
                                         Spacer(modifier = Modifier.height(4.dp))
 
-                                        // Sub-action buttons (Like, Reply, Hide, Delete)
+                                        // Sub-action buttons (only Like and Reply)
                                         Row(
+                                            modifier = Modifier.padding(start = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                                         ) {
@@ -1648,30 +1712,13 @@ fun VideoDiscussionModal(
                                                 fontSize = 14.sp,
                                                 color = AppColors.textSecondary,
                                                 modifier = Modifier.clickable {
-                                                    replyingToUser = comment.author.name
-                                                    commentText = "@${comment.author.name} "
+                                                    runWithCommentActionLoader {
+                                                        replyingToUser = comment.author.name
+                                                        commentText = "@${comment.author.name} "
+                                                        runCatching { commentInputFocusRequester.requestFocus() }
+                                                    }
                                                 }
                                             )
-
-                                            Text(
-                                                text = if (isHidden) "Unhide" else "Hide",
-                                                fontFamily = InterFontFamily,
-                                                fontWeight = FontWeight.Medium,
-                                                fontSize = 14.sp,
-                                                color = AppColors.textSecondary,
-                                                modifier = Modifier.clickable { isHidden = !isHidden }
-                                            )
-
-                                            if (currentUser?.id == comment.author.id || currentUser?.id == 1L) {
-                                                Text(
-                                                    text = "Delete",
-                                                    fontFamily = InterFontFamily,
-                                                    fontWeight = FontWeight.Medium,
-                                                    fontSize = 11.5.sp,
-                                                    color = AppColors.dangerText,
-                                                    modifier = Modifier.clickable { onDeleteComment(comment.id) }
-                                                )
-                                            }
                                         }
                                     }
                                 }
@@ -1777,7 +1824,9 @@ fun VideoDiscussionModal(
                                     fontSize = 13.5.sp
                                 )
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(commentInputFocusRequester),
                             shape = RoundedCornerShape(24.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedContainerColor = AppColors.bgInput,
@@ -1818,6 +1867,35 @@ fun VideoDiscussionModal(
                     }
                 }
             }
+
+            CommentActionLoaderOverlay(visible = isActionLoading)
+        }
+
+        selectedCommentForActions?.let { c ->
+            CommentActionModal(
+                isOpen = true,
+                onClose = { selectedCommentForActions = null },
+                comment = c,
+                currentUserId = currentUser?.id ?: 0L,
+                isAdmin = currentUser?.role in listOf("admin", "moderator") || currentUser?.id == 1L,
+                onToggleHide = { commentId ->
+                    hiddenCommentIds = if (hiddenCommentIds.contains(commentId)) {
+                        hiddenCommentIds - commentId
+                    } else {
+                        hiddenCommentIds + commentId
+                    }
+                    selectedCommentForActions = null
+                },
+                onDelete = { commentId ->
+                    onDeleteComment(commentId)
+                    selectedCommentForActions = null
+                },
+                onReply = { comment ->
+                    replyingToUser = comment.author.name
+                    commentText = "@${comment.author.name} "
+                    runCatching { commentInputFocusRequester.requestFocus() }
+                }
+            )
         }
     }
 }

@@ -953,7 +953,8 @@ fun MemoriesPage(
                         galleryState = null
                         shareSheetPost = currentPost
                     },
-                    onSave = { onSavePost?.invoke(currentPost.id) }
+                    onSave = { onSavePost?.invoke(currentPost.id) },
+                    onReportPost = { postId, reason -> onReportPost?.invoke(postId, reason) }
                 )
             }
         }
