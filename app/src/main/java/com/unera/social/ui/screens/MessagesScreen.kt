@@ -91,28 +91,41 @@ fun MessagesScreen(
 
     // If an active conversation is open, render ChatWindow
     if (activeConversationId != null) {
-        val activeConv = conversations.find { it.id == activeConversationId }
-            ?: Conversation(
-                id = activeConversationId,
-                participant = User(id = 0L, name = "Chat", username = "@chat", profileImageUrl = ""),
-                lastMessage = "",
-                lastTimestamp = "Just now"
-            )
+        val activeConv = ChatMessageUtils.findConversationByIdOrParticipant(
+            conversations,
+            activeConversationId
+        ) ?: Conversation(
+            id = activeConversationId,
+            participant = User(id = 0L, name = "Chat", username = "@chat", profileImageUrl = ""),
+            lastMessage = "",
+            lastTimestamp = "Just now"
+        )
 
+        val revealKey = if (activeConv.participant.id > 0L) "peer_${activeConv.participant.id}" else activeConversationId
         CoordinatedDestinationReveal(
             destinationType = DestinationType.MESSAGES,
-            key = activeConversationId
+            key = revealKey
         ) {
             ChatWindow(
                 conversation = activeConv,
                 currentUser = currentUser,
                 isRecipientOnline = recipientOnline || activeConv.participant.isOnline,
                 recipientLastSeen = recipientLastSeen,
-                draftText = chatDrafts[activeConv.id].orEmpty(),
-                draftProduct = chatProductDrafts[activeConv.id],
+                draftText = chatDrafts[activeConv.id] ?: chatDrafts[activeConversationId].orEmpty(),
+                draftProduct = chatProductDrafts[activeConv.id] ?: chatProductDrafts[activeConversationId],
                 onDraftChange = { onUpdateDraft?.invoke(activeConv.id, it) },
-                onClearDraft = { onClearDraft?.invoke(activeConv.id) },
-                onClearProductDraft = { onClearProductDraft?.invoke(activeConv.id) },
+                onClearDraft = {
+                    onClearDraft?.invoke(activeConv.id)
+                    if (activeConv.id != activeConversationId) {
+                        onClearDraft?.invoke(activeConversationId)
+                    }
+                },
+                onClearProductDraft = {
+                    onClearProductDraft?.invoke(activeConv.id)
+                    if (activeConv.id != activeConversationId) {
+                        onClearProductDraft?.invoke(activeConversationId)
+                    }
+                },
                 onBack = onCloseConversation,
                 onSendMessage = { text, replyToId ->
                     onSendMessage(activeConv.id, text, replyToId, emptyList())
@@ -569,7 +582,7 @@ fun ConversationItem(
                     Text(
                         text = conversation.participant.name,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 19.sp,
+                        fontSize = 16.sp,
                         fontFamily = InterFontFamily,
                         color = AppColors.textPrimary,
                         maxLines = 1,
@@ -658,7 +671,7 @@ fun ConversationItem(
                             }
                             Text(
                                 text = latestMessageText,
-                                fontSize = 20.sp,
+                                fontSize = 14.sp,
                                 color = when {
                                     isMissedPreview -> Color(0xFFEF4444)
                                     conversation.unreadCount > 0 -> AppColors.textPrimary

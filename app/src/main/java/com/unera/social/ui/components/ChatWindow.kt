@@ -41,6 +41,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -48,6 +51,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -147,9 +153,10 @@ fun ChatWindow(
         }
     }
 
-    var inputText by remember(conversation.id) { mutableStateOf(draftText) }
-    var lastAppliedDraft by remember(conversation.id) { mutableStateOf(draftText) }
-    LaunchedEffect(conversation.id, draftText) {
+    val composerKey = if (conversation.participant.id > 0L) "peer_${conversation.participant.id}" else conversation.id
+    var inputText by remember(composerKey) { mutableStateOf(draftText) }
+    var lastAppliedDraft by remember(composerKey) { mutableStateOf(draftText) }
+    LaunchedEffect(composerKey, draftText) {
         if (draftText != lastAppliedDraft) {
             lastAppliedDraft = draftText
             if (draftText.isNotEmpty()) {
@@ -225,10 +232,27 @@ fun ChatWindow(
         conversation.messages.filter { ChatMessageUtils.shouldDisplayChatMessage(it) }
     }
 
+    val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val inputFocusRequester = remember { FocusRequester() }
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+
     // Auto-scroll to bottom on new message
     LaunchedEffect(visibleMessages.size) {
         if (visibleMessages.isNotEmpty()) {
             listState.animateScrollToItem(visibleMessages.size - 1)
+        }
+    }
+
+    // Keep latest messages visible above the raised typing area when the soft keyboard opens
+    LaunchedEffect(isImeVisible) {
+        if (isImeVisible) {
+            showAttachmentMenu = false
+            showEmojiPicker = false
+            if (visibleMessages.isNotEmpty()) {
+                listState.animateScrollToItem(visibleMessages.size - 1)
+            }
         }
     }
 
@@ -241,6 +265,8 @@ fun ChatWindow(
         modifier = modifier
             .fillMaxSize()
             .background(if (AppColors.isLight) AppColors.bgScreen else Color.Black)
+            .consumeWindowInsets(WindowInsets.navigationBars)
+            .imePadding()
             .testTag("chat_window_root")
     ) {
         // ==========================================
@@ -310,7 +336,7 @@ fun ChatWindow(
                         ) {
                             Text(
                                 text = participant.name,
-                                fontSize = 19.sp,
+                                fontSize = 17.sp,
                                 fontFamily = InterFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -654,8 +680,8 @@ fun ChatWindow(
                                 val single = standaloneReactions.first()
                                 Box(
                                     modifier = Modifier
-                                        .size(96.dp)
-                                        .padding(2.dp)
+                                        .size(26.dp)
+                                        .padding(1.dp)
                                         .testTag("chat_reaction_emoji_${msg.id}"),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -671,7 +697,7 @@ fun ChatWindow(
                                 }
                             } else if (standaloneReactions.isNotEmpty()) {
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .padding(2.dp)
@@ -679,7 +705,7 @@ fun ChatWindow(
                                 ) {
                                     standaloneReactions.forEach { reaction ->
                                         Box(
-                                            modifier = Modifier.size(62.dp),
+                                            modifier = Modifier.size(22.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             AsyncImage(
@@ -697,8 +723,8 @@ fun ChatWindow(
                             } else {
                                 Text(
                                     text = cleanMessageText.trim(),
-                                    fontSize = 46.sp,
-                                    lineHeight = 52.sp,
+                                    fontSize = 22.sp,
+                                    lineHeight = 26.sp,
                                     modifier = Modifier
                                         .padding(horizontal = 4.dp, vertical = 2.dp)
                                         .testTag("chat_standalone_emoji_${msg.id}")
@@ -1066,14 +1092,14 @@ fun ChatWindow(
                                                 }
                                             }
                                         } else {
-                                            // 4. Normal Text Message / Caption
+                                            // 4. Normal Text Message / Caption (emojis with text stay normal)
                                             if (cleanMessageText.isNotBlank()) {
                                                 Text(
                                                     text = cleanMessageText,
-                                                    fontSize = 16.sp,
+                                                    fontSize = 14.sp,
                                                     fontFamily = InterFontFamily,
                                                     fontWeight = FontWeight.Normal,
-                                                    lineHeight = 22.sp,
+                                                    lineHeight = 20.sp,
                                                     color = if (isMine) Color.White else AppColors.textPrimary
                                                 )
                                             }
@@ -1295,7 +1321,7 @@ fun ChatWindow(
                 border = BorderStroke(0.5.dp, AppColors.border),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(150.dp)
+                    .height(128.dp)
                     .testTag("chat_3d_emoji_drawer")
             ) {
                 ReactionEmojiPickerGrid(
@@ -1405,8 +1431,13 @@ fun ChatWindow(
                 // Attach (+) icon
                 IconButton(
                     onClick = {
-                        showAttachmentMenu = !showAttachmentMenu
+                        val opening = !showAttachmentMenu
+                        showAttachmentMenu = opening
                         showEmojiPicker = false
+                        if (opening) {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        }
                     },
                     modifier = Modifier.size(38.dp)
                 ) {
@@ -1465,13 +1496,20 @@ fun ChatWindow(
                                 color = AppColors.textPrimary,
                                 fontFamily = InterFontFamily,
                                 fontWeight = FontWeight.Normal,
-                                fontSize = 15.sp,
+                                fontSize = 14.sp,
                                 lineHeight = 20.sp
                             ),
                             cursorBrush = SolidColor(AppColors.primaryBlue),
                             maxLines = 4,
                             modifier = Modifier
                                 .weight(1f)
+                                .focusRequester(inputFocusRequester)
+                                .onFocusChanged { focusState ->
+                                    if (focusState.isFocused) {
+                                        showEmojiPicker = false
+                                        showAttachmentMenu = false
+                                    }
+                                }
                                 .padding(vertical = 6.dp)
                                 .testTag("chat_input_text_field"),
                             decorationBox = { innerTextField ->
@@ -1483,7 +1521,7 @@ fun ChatWindow(
                                         Text(
                                             text = if (editTarget != null) "Edit message" else "Message...",
                                             color = AppColors.textMuted,
-                                            fontSize = 15.sp,
+                                            fontSize = 14.sp,
                                             fontFamily = InterFontFamily,
                                             fontWeight = FontWeight.Normal
                                         )
@@ -1496,8 +1534,13 @@ fun ChatWindow(
                         // Single 3D Emoji picker toggle inside pill
                         IconButton(
                             onClick = {
-                                showEmojiPicker = !showEmojiPicker
+                                val opening = !showEmojiPicker
+                                showEmojiPicker = opening
                                 showAttachmentMenu = false
+                                if (opening) {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                }
                             },
                             modifier = Modifier
                                 .size(34.dp)
@@ -2632,7 +2675,7 @@ fun ReactionEmojiPickerGrid(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(32.dp)
                             .scale(bounceScale),
                         contentAlignment = Alignment.Center
                     ) {

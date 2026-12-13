@@ -25,6 +25,12 @@ data class CallEvent(
     val payload: JSONObject?
 )
 
+data class CallPollResult(
+    val events: List<CallEvent>,
+    val nextCursor: Long,
+    val callStatus: String? = null
+)
+
 data class IncomingCall(
     val id: String,
     val callerId: Long,
@@ -747,7 +753,17 @@ object MessagesApiService {
                 token = token
             )
             val root = JSONObject(res)
-            root.optString("call_id").takeIf { it.isNotBlank() }
+            val nestedData = root.optJSONObject("data")
+            val nestedCall = root.optJSONObject("call")
+            listOf(
+                root.optString("call_id", ""),
+                root.optString("id", ""),
+                root.optString("callId", ""),
+                nestedData?.optString("call_id", "").orEmpty(),
+                nestedData?.optString("id", "").orEmpty(),
+                nestedCall?.optString("call_id", "").orEmpty(),
+                nestedCall?.optString("id", "").orEmpty()
+            ).firstOrNull { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
         } catch (e: Exception) {
             e.printStackTrace()
             null
@@ -766,11 +782,13 @@ object MessagesApiService {
         userId: Long,
         token: String?
     ): Boolean = withContext(Dispatchers.IO) {
-        if (callId.isBlank() || toUserId <= 0L || userId <= 0L) return@withContext false
+        if (callId.isBlank() || userId <= 0L) return@withContext false
         try {
             val body = JSONObject().apply {
                 put("call_id", callId)
-                put("to_user_id", toUserId)
+                if (toUserId > 0L) {
+                    put("to_user_id", toUserId)
+                }
                 put("type", type)
                 if (payload != null) put("payload", payload) else put("payload", JSONObject.NULL)
             }
@@ -788,41 +806,84 @@ object MessagesApiService {
         }
     }
 
+    suspend fun sendSignalWithRetry(
+        callId: String,
+        toUserId: Long,
+        type: String,
+        payload: JSONObject? = null,
+        userId: Long,
+        token: String?,
+        maxAttempts: Int = 3
+    ): Boolean {
+        for (attempt in 1..maxAttempts.coerceAtLeast(1)) {
+            if (sendSignal(callId, toUserId, type, payload, userId, token)) {
+                return true
+            }
+            if (attempt < maxAttempts) {
+                kotlinx.coroutines.delay(250L * attempt)
+            }
+        }
+        return false
+    }
+
     /**
      * GET /api/calls/poll?call_id=&after=
-     * Polls for incoming signals for an active call.
+     * Polls for incoming signals and live call status for an active/outgoing call.
      */
-    suspend fun pollCallEvents(callId: String, after: Long, userId: Long, token: String?): Pair<List<CallEvent>, Long> = withContext(Dispatchers.IO) {
-        if (callId.isBlank() || userId <= 0L) return@withContext Pair(emptyList(), after)
+    suspend fun pollCallState(callId: String, after: Long, userId: Long, token: String?): CallPollResult = withContext(Dispatchers.IO) {
+        if (callId.isBlank() || userId <= 0L) return@withContext CallPollResult(emptyList(), after, null)
         try {
             val res = apiFetch(
                 endpoint = "/api/calls/poll?call_id=${java.net.URLEncoder.encode(callId, "UTF-8")}&after=$after",
                 method = "GET",
                 userId = userId,
                 token = token,
-                timeoutMs = 6000
+                timeoutMs = 5000
             )
             val root = JSONObject(res)
             val eventsArr = root.optJSONArray("events")
-            val newCursor = root.optLong("cursor", after)
+            val rootCursor = root.optLong("cursor", after)
 
             val list = mutableListOf<CallEvent>()
+            var maxEventSeq = after
             if (eventsArr != null) {
                 for (i in 0 until eventsArr.length()) {
                     val ev = eventsArr.optJSONObject(i) ?: continue
-                    list.add(
-                        CallEvent(
-                            seq = ev.optLong("seq", 0L),
-                            type = ev.optString("type", ""),
-                            payload = ev.optJSONObject("payload")
+                    val seq = ev.optLong("seq", ev.optLong("id", 0L))
+                    if (seq > maxEventSeq) maxEventSeq = seq
+                    val evType = ev.optString("type", "")
+                        .ifBlank { ev.optString("event", "") }
+                        .ifBlank { ev.optString("action", "") }
+                    if (evType.isNotBlank() && !evType.equals("null", ignoreCase = true)) {
+                        list.add(
+                            CallEvent(
+                                seq = seq,
+                                type = evType,
+                                payload = ev.optJSONObject("payload")
+                            )
                         )
-                    )
+                    }
                 }
             }
-            Pair(list, newCursor)
+
+            val callObj = root.optJSONObject("call") ?: root.optJSONObject("data")
+            val rawStatus = listOf(
+                root.optString("status", ""),
+                root.optString("call_status", ""),
+                callObj?.optString("status", "").orEmpty(),
+                callObj?.optString("call_status", "").orEmpty()
+            ).firstOrNull { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+
+            val nextCursor = maxOf(after, rootCursor, maxEventSeq)
+            CallPollResult(events = list, nextCursor = nextCursor, callStatus = rawStatus)
         } catch (e: Exception) {
-            Pair(emptyList(), after)
+            CallPollResult(emptyList(), after, null)
         }
+    }
+
+    suspend fun pollCallEvents(callId: String, after: Long, userId: Long, token: String?): Pair<List<CallEvent>, Long> {
+        val result = pollCallState(callId, after, userId, token)
+        return Pair(result.events, result.nextCursor)
     }
 
     /**
@@ -839,30 +900,7 @@ object MessagesApiService {
                 token = token,
                 timeoutMs = 4000
             )
-            val root = JSONObject(res)
-            val callObj = root.optJSONObject("call") ?: return@withContext null
-            val id = callObj.optString("id", "")
-            val status = callObj.optString("status", "")
-            if (id.isBlank() || status != "ringing") return@withContext null
-
-            val callerId = callObj.optLong("caller_id", 0L)
-            val calleeId = callObj.optLong("callee_id", 0L)
-            val callType = callObj.optString("call_type", "voice")
-            val callerName = callObj.optString("caller_name", "User")
-            val callerUsername = callObj.optString("caller_username", "")
-            val callerAvatar = (callObj.optString("caller_avatar").takeIf { it.isNotBlank() && it != "null" }
-                ?: callObj.optString("caller_profile_image_url").takeIf { it.isNotBlank() && it != "null" })
-
-            IncomingCall(
-                id = id,
-                callerId = callerId,
-                calleeId = calleeId,
-                callType = callType,
-                status = status,
-                callerName = callerName,
-                callerUsername = callerUsername,
-                callerAvatar = callerAvatar
-            )
+            com.unera.social.service.IncomingCallCoordinator.parseIncomingCallFromApi(res)
         } catch (e: Exception) {
             null
         }

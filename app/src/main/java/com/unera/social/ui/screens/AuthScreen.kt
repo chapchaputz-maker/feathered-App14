@@ -1,6 +1,8 @@
 package com.unera.social.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,9 +10,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -19,22 +26,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.layout.ContentScale
 import coil.compose.AsyncImage
-import com.unera.social.R
 import com.unera.social.ui.theme.AppColors
 import com.unera.social.ui.theme.InterFontFamily
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 private val APP_NAME = "Feathered"
 private val APP_LOGO = "https://media.featheredsocial.site/file_00000000fcd8820ebece7f0c251fccf1.png"
@@ -132,10 +139,12 @@ fun AuthScreen(
 ) {
     var mode by remember { mutableStateOf(initialMode) } // "login", "register", "forgot"
 
+    val rootBg = if (mode == "register") AppColors.bgSurface else AuthBgDark
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(AuthBgDark)
+            .background(rootBg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .testTag("auth_screen")
@@ -436,8 +445,13 @@ fun LoginView(
 }
 
 /**
- * RegisterView - Matches web Register in Auth.tsx
+ * RegisterView - Full-flat, 4-page Facebook-style account creation flow:
+ * 1. Names (First name required, Second name optional)
+ * 2. Locations (Country & City/Region)
+ * 3. Gender & Birth date
+ * 4. Email & Password -> Sign Up
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RegisterView(
     onBackToLogin: () -> Unit,
@@ -451,14 +465,15 @@ fun RegisterView(
         gender: String
     ) -> Pair<Boolean, String?>
 ) {
+    var currentStep by remember { mutableIntStateOf(0) } // 0..3
+    val totalSteps = 4
+
     var firstName by remember { mutableStateOf("") }
-    var surname by remember { mutableStateOf("") }
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
+    var secondName by remember { mutableStateOf("") }
 
     var selectedCountry by remember { mutableStateOf(COUNTRIES_LIST[0]) } // Tanzania
-    var showCountryPicker by remember { mutableStateOf(false) }
+    var showCountrySheet by remember { mutableStateOf(false) }
+    var countrySearch by remember { mutableStateOf("") }
     var region by remember { mutableStateOf("Dar es Salaam") }
 
     var day by remember { mutableIntStateOf(15) }
@@ -469,437 +484,1040 @@ fun RegisterView(
     var showYearMenu by remember { mutableStateOf(false) }
     var gender by remember { mutableStateOf("Female") }
 
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+
     var error by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
+    val flatSurface = AppColors.bgSurface
+    val hairlineColor = if (AppColors.isLight) Color(0xFFCCD0D5) else Color(0xFF334155)
+    val months = remember { listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec") }
+
+    // Clamp day cleanly when month or year changes
+    val maxDayInMonth = remember(month, year) {
+        when (month) {
+            2 -> if ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) 29 else 28
+            4, 6, 9, 11 -> 30
+            else -> 31
+        }
+    }
+    LaunchedEffect(maxDayInMonth) {
+        if (day > maxDayInMonth) day = maxDayInMonth
+    }
+
+    val ageYears = remember(day, month, year) {
+        val cal = Calendar.getInstance()
+        var age = cal.get(Calendar.YEAR) - year
+        val currentMonth = cal.get(Calendar.MONTH) + 1
+        val currentDay = cal.get(Calendar.DAY_OF_MONTH)
+        if (currentMonth < month || (currentMonth == month && currentDay < day)) {
+            age--
+        }
+        age.coerceAtLeast(0)
+    }
+
     val birthDate = "%04d-%02d-%02d".format(year, month, day)
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 20.dp, vertical = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        item {
-            BrandHeader(size = 44)
-            Spacer(modifier = Modifier.height(8.dp))
-            Text("Sign Up", fontSize = 22.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold, color = AuthTextPrimary)
-            Text("It's quick and easy.", fontSize = 14.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal, color = AuthTextSecondary)
+    val goBack = {
+        if (!loading) {
+            error = ""
+            if (currentStep > 0) {
+                currentStep -= 1
+            } else {
+                onBackToLogin()
+            }
+        }
+    }
 
-            Spacer(modifier = Modifier.height(20.dp))
+    BackHandler(enabled = !loading) {
+        goBack()
+    }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 400.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (error.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(AppColors.dangerBg)
-                            .border(1.dp, AppColors.dangerText, RoundedCornerShape(8.dp))
-                            .padding(12.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(text = error, color = AppColors.dangerText, fontSize = 13.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal, textAlign = TextAlign.Center)
-                    }
+    val progressTarget = ((currentStep + 1).toFloat() / totalSteps.toFloat()).coerceIn(0f, 1f)
+
+    val flatFieldColors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = Color.Transparent,
+        unfocusedContainerColor = Color.Transparent,
+        focusedTextColor = AuthTextPrimary,
+        unfocusedTextColor = AuthTextPrimary,
+        focusedBorderColor = AuthBluePrimary,
+        unfocusedBorderColor = hairlineColor,
+        cursorColor = AuthBluePrimary
+    )
+
+    val advanceStep: () -> Unit = {
+        error = ""
+        when (currentStep) {
+            0 -> {
+                if (firstName.trim().isBlank()) {
+                    error = "Please enter your first name."
+                } else {
+                    currentStep = 1
                 }
-
-                // First Name & Surname row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = firstName,
-                        onValueChange = { firstName = it },
-                        textStyle = LocalTextStyle.current.copy(fontFamily = InterFontFamily, fontWeight = FontWeight.Normal),
-                        placeholder = { Text("First name", color = AuthTextSecondary, fontSize = 15.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(8.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = AuthCardDark,
-                            unfocusedContainerColor = AuthCardDark,
-                            focusedTextColor = AuthTextPrimary,
-                            unfocusedTextColor = AuthTextPrimary,
-                            focusedBorderColor = AuthBluePrimary,
-                            unfocusedBorderColor = AuthBorderDark
-                        ),
-                        modifier = Modifier.weight(1f).testTag("register_first_name_input")
-                    )
-
-                    OutlinedTextField(
-                        value = surname,
-                        onValueChange = { surname = it },
-                        textStyle = LocalTextStyle.current.copy(fontFamily = InterFontFamily, fontWeight = FontWeight.Normal),
-                        placeholder = { Text("Surname", color = AuthTextSecondary, fontSize = 15.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(8.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = AuthCardDark,
-                            unfocusedContainerColor = AuthCardDark,
-                            focusedTextColor = AuthTextPrimary,
-                            unfocusedTextColor = AuthTextPrimary,
-                            focusedBorderColor = AuthBluePrimary,
-                            unfocusedBorderColor = AuthBorderDark
-                        ),
-                        modifier = Modifier.weight(1f).testTag("register_surname_input")
-                    )
+            }
+            1 -> {
+                if (region.trim().isBlank()) {
+                    error = "Please enter your city or region."
+                } else {
+                    currentStep = 2
                 }
-
-                // Nationality selection button
-                Surface(
-                    onClick = { showCountryPicker = true },
-                    shape = RoundedCornerShape(8.dp),
-                    color = AuthCardDark,
-                    border = BorderStroke(1.dp, AuthBorderDark),
-                    modifier = Modifier.fillMaxWidth().height(52.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(selectedCountry.flag, fontSize = 18.sp, fontFamily = InterFontFamily)
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(selectedCountry.name, color = AuthTextPrimary, fontSize = 15.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal)
-                        }
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = AuthTextSecondary)
-                    }
-                }
-
-                // Region Input
-                OutlinedTextField(
-                    value = region,
-                    onValueChange = { region = it },
-                    textStyle = LocalTextStyle.current.copy(fontFamily = InterFontFamily, fontWeight = FontWeight.Normal),
-                    placeholder = { Text("Region (e.g. Dar es Salaam)", color = AuthTextSecondary, fontSize = 15.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = AuthCardDark,
-                        unfocusedContainerColor = AuthCardDark,
-                        focusedTextColor = AuthTextPrimary,
-                        unfocusedTextColor = AuthTextPrimary,
-                        focusedBorderColor = AuthBluePrimary,
-                        unfocusedBorderColor = AuthCardDark
-                    ),
-                    modifier = Modifier.fillMaxWidth().testTag("register_region_input")
-                )
-
-                // Email Input
-                OutlinedTextField(
-                    value = email,
-                    onValueChange = { email = it.replace(" ", "").lowercase() },
-                    textStyle = LocalTextStyle.current.copy(fontFamily = InterFontFamily, fontWeight = FontWeight.Normal),
-                    placeholder = { Text("Email address", color = AuthTextSecondary, fontSize = 15.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = AuthCardDark,
-                        unfocusedContainerColor = AuthCardDark,
-                        focusedTextColor = AuthTextPrimary,
-                        unfocusedTextColor = AuthTextPrimary,
-                        focusedBorderColor = AuthBluePrimary,
-                        unfocusedBorderColor = AuthCardDark
-                    ),
-                    modifier = Modifier.fillMaxWidth().testTag("register_email_input")
-                )
-
-                // Password Input
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    textStyle = LocalTextStyle.current.copy(fontFamily = InterFontFamily, fontWeight = FontWeight.Normal),
-                    placeholder = { Text("Password (min 6 characters)", color = AuthTextSecondary, fontSize = 15.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal) },
-                    singleLine = true,
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(
-                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = null,
-                                tint = AuthTextSecondary
-                            )
-                        }
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = AuthCardDark,
-                        unfocusedContainerColor = AuthCardDark,
-                        focusedTextColor = AuthTextPrimary,
-                        unfocusedTextColor = AuthTextPrimary,
-                        focusedBorderColor = AuthBluePrimary,
-                        unfocusedBorderColor = AuthCardDark
-                    ),
-                    modifier = Modifier.fillMaxWidth().testTag("register_password_input")
-                )
-
-                // Date of Birth Dropdowns
-                Column {
-                    Text("Date of birth", fontSize = 12.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold, color = AuthTextSecondary, modifier = Modifier.padding(bottom = 4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        // Day Selector
-                        Box(modifier = Modifier.weight(1f)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(AuthCardDark)
-                                    .border(1.dp, AuthBorderDark, RoundedCornerShape(8.dp))
-                                    .clickable { showDayMenu = true }
-                                    .padding(horizontal = 10.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(day.toString(), color = AuthTextPrimary, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = AuthTextSecondary, modifier = Modifier.size(18.dp))
-                            }
-                            DropdownMenu(
-                                expanded = showDayMenu,
-                                onDismissRequest = { showDayMenu = false },
-                                modifier = Modifier
-                                    .background(AppColors.bgCard)
-                                    .heightIn(max = 240.dp)
-                            ) {
-                                (1..31).forEach { d ->
-                                    DropdownMenuItem(
-                                        text = { Text(d.toString(), color = AuthTextPrimary, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium) },
-                                        onClick = {
-                                            day = d
-                                            showDayMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        // Month Selector
-                        val months = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-                        Box(modifier = Modifier.weight(1f)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(AuthCardDark)
-                                    .border(1.dp, AuthBorderDark, RoundedCornerShape(8.dp))
-                                    .clickable { showMonthMenu = true }
-                                    .padding(horizontal = 10.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(months[(month - 1).coerceIn(0, 11)], color = AuthTextPrimary, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = AuthTextSecondary, modifier = Modifier.size(18.dp))
-                            }
-                            DropdownMenu(
-                                expanded = showMonthMenu,
-                                onDismissRequest = { showMonthMenu = false },
-                                modifier = Modifier
-                                    .background(AppColors.bgCard)
-                                    .heightIn(max = 240.dp)
-                            ) {
-                                months.forEachIndexed { idx, m ->
-                                    DropdownMenuItem(
-                                        text = { Text(m, color = AuthTextPrimary, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium) },
-                                        onClick = {
-                                            month = idx + 1
-                                            showMonthMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        // Year Selector
-                        Box(modifier = Modifier.weight(1f)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(AuthCardDark)
-                                    .border(1.dp, AuthBorderDark, RoundedCornerShape(8.dp))
-                                    .clickable { showYearMenu = true }
-                                    .padding(horizontal = 10.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(year.toString(), color = AuthTextPrimary, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = AuthTextSecondary, modifier = Modifier.size(18.dp))
-                            }
-                            DropdownMenu(
-                                expanded = showYearMenu,
-                                onDismissRequest = { showYearMenu = false },
-                                modifier = Modifier
-                                    .background(AppColors.bgCard)
-                                    .heightIn(max = 240.dp)
-                            ) {
-                                (2012 downTo 1920).forEach { y ->
-                                    DropdownMenuItem(
-                                        text = { Text(y.toString(), color = AuthTextPrimary, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium) },
-                                        onClick = {
-                                            year = y
-                                            showYearMenu = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Gender Selection Radio Cards matching web
-                Column {
-                    Text("Gender", fontSize = 12.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold, color = AuthTextSecondary, modifier = Modifier.padding(bottom = 4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf("Female", "Male").forEach { opt ->
-                            val isSel = gender == opt
-                            Surface(
-                                onClick = { gender = opt },
-                                shape = RoundedCornerShape(8.dp),
-                                color = AuthCardDark,
-                                border = BorderStroke(1.dp, if (isSel) AuthBluePrimary else AuthBorderDark),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(opt, color = AuthTextPrimary, fontSize = 14.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium)
-                                    RadioButton(
-                                        selected = isSel,
-                                        onClick = { gender = opt },
-                                        colors = RadioButtonDefaults.colors(selectedColor = AuthBluePrimary)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Text(
-                    text = "By clicking Sign Up, you agree to our Terms, Privacy Policy and Cookies Policy.",
-                    fontSize = 11.sp,
-                    fontFamily = InterFontFamily,
-                    fontWeight = FontWeight.Normal,
-                    color = AuthTextSecondary,
-                    lineHeight = 15.sp,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-
-                // Sign Up Button: bg-[#00A400]
-                Button(
-                    onClick = {
-                        error = ""
-                        val fullName = if (surname.isNotBlank()) "${firstName.trim()} ${surname.trim()}" else firstName.trim()
-                        val cleanEmail = email.trim().lowercase()
-                        val cleanPassword = password.trim()
-                        if (fullName.isBlank()) {
-                            error = "Please enter your name."
-                            return@Button
-                        }
-                        if (cleanEmail.isBlank()) {
-                            error = "Please enter your email."
-                            return@Button
-                        }
-                        if (cleanPassword.length < 6) {
-                            error = "Password must be at least 6 characters."
-                            return@Button
-                        }
-                        loading = true
-                        coroutineScope.launch {
-                            val (ok, errorMsg) = onRegisterSubmit(
-                                fullName,
-                                cleanEmail,
-                                cleanPassword,
-                                selectedCountry.name,
-                                region,
-                                birthDate,
-                                gender
-                            )
-                            loading = false
-                            if (!ok) {
-                                error = errorMsg ?: "Signup failed. Please try again."
-                            }
-                        }
-                    },
-                    enabled = !loading,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AuthGreenSubmit),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("register_submit_btn")
-                ) {
-                    if (loading) {
-                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Creating...", fontSize = 16.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium, color = Color.White)
-                    } else {
-                        Text("Sign Up", fontSize = 16.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Medium, color = Color.White)
-                    }
-                }
-
-                Box(
-                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Already have an account?",
-                        fontSize = 14.sp,
-                        color = AuthBluePrimary,
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.clickable { onBackToLogin() }
-                    )
+            }
+            2 -> {
+                if (ageYears < 13) {
+                    error = "You must be at least 13 years old to sign up."
+                } else {
+                    currentStep = 3
                 }
             }
         }
     }
 
-    // Country Picker Dialog
-    if (showCountryPicker) {
-        Dialog(onDismissRequest = { showCountryPicker = false }) {
-            Card(
+    val submitSignup: () -> Unit = {
+        error = ""
+        val fullName = if (secondName.isNotBlank()) {
+            "${firstName.trim()} ${secondName.trim()}"
+        } else {
+            firstName.trim()
+        }
+        val cleanEmail = email.trim().lowercase()
+        val cleanPassword = password.trim()
+        when {
+            fullName.isBlank() -> {
+                currentStep = 0
+                error = "Please enter your first name."
+            }
+            cleanEmail.isBlank() || !cleanEmail.contains("@") || !cleanEmail.contains(".") -> {
+                error = "Please enter a valid email address."
+            }
+            cleanPassword.length < 6 -> {
+                error = "Password must be at least 6 characters."
+            }
+            else -> {
+                loading = true
+                coroutineScope.launch {
+                    val (ok, errorMsg) = onRegisterSubmit(
+                        fullName,
+                        cleanEmail,
+                        cleanPassword,
+                        selectedCountry.name,
+                        region.trim().ifBlank { "Dar es Salaam" },
+                        birthDate,
+                        gender
+                    )
+                    loading = false
+                    if (!ok) {
+                        error = errorMsg ?: "Signup failed. Please try again."
+                    }
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(flatSurface)
+            .imePadding()
+            .testTag("register_flat_screen")
+    ) {
+        // Minimal Flat Top Header (Back arrow + subtle step indicator)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            IconButton(
+                onClick = goBack,
+                enabled = !loading,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("register_back_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = AuthTextPrimary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Text(
+                text = "Step ${currentStep + 1} of $totalSteps",
+                fontSize = 13.sp,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.Medium,
+                color = AuthTextSecondary,
+                modifier = Modifier.padding(end = 12.dp)
+            )
+        }
+
+        // Instant, Non-Delaying Full-Width Flat Progress Bar
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .background(hairlineColor.copy(alpha = 0.45f))
+                .testTag("register_progress_bar")
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(progressTarget)
+                    .fillMaxHeight()
+                    .background(AuthBluePrimary)
+            )
+        }
+
+        // Flat Page Content Area (Zero Cards, Zero Outer Containers)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 450.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = AppColors.bgCard),
-                border = BorderStroke(1.dp, AppColors.border)
+                    .widthIn(max = 460.dp)
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Select Nationality", fontFamily = InterFontFamily, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = AuthTextPrimary)
-                    Spacer(modifier = Modifier.height(10.dp))
-                    LazyColumn(modifier = Modifier.weight(1f)) {
-                        items(COUNTRIES_LIST) { c ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        selectedCountry = c
-                                        showCountryPicker = false
+                AnimatedContent(
+                    targetState = currentStep,
+                    transitionSpec = {
+                        val direction = if (targetState > initialState) 1 else -1
+                        (slideInHorizontally(animationSpec = tween(160)) { width -> direction * (width / 3) } +
+                            fadeIn(animationSpec = tween(140))) togetherWith
+                            (slideOutHorizontally(animationSpec = tween(140)) { width -> -direction * (width / 4) } +
+                                fadeOut(animationSpec = tween(110)))
+                    },
+                    label = "SignupStepTransition"
+                ) { step ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        when (step) {
+                            // PAGE 1: NAMES
+                            0 -> {
+                                Text(
+                                    text = "What's your name?",
+                                    fontSize = 24.sp,
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AuthTextPrimary,
+                                    modifier = Modifier.testTag("register_step_title")
+                                )
+                                Text(
+                                    text = "Enter the name you use in real life.",
+                                    fontSize = 14.sp,
+                                    fontFamily = InterFontFamily,
+                                    color = AuthTextSecondary
+                                )
+
+                                Spacer(modifier = Modifier.height(4.dp))
+
+                                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                                    val sideBySide = maxWidth >= 420.dp
+                                    if (sideBySide) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = firstName,
+                                                onValueChange = {
+                                                    firstName = it
+                                                    if (error.isNotBlank()) error = ""
+                                                },
+                                                label = {
+                                                    Text(
+                                                        "First name",
+                                                        fontSize = 14.sp,
+                                                        fontFamily = InterFontFamily
+                                                    )
+                                                },
+                                                textStyle = LocalTextStyle.current.copy(
+                                                    fontSize = 16.sp,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Normal
+                                                ),
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(
+                                                    capitalization = KeyboardCapitalization.Words,
+                                                    imeAction = ImeAction.Next
+                                                ),
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = flatFieldColors,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("register_first_name_input")
+                                            )
+
+                                            OutlinedTextField(
+                                                value = secondName,
+                                                onValueChange = { secondName = it },
+                                                label = {
+                                                    Text(
+                                                        "Second name (optional)",
+                                                        fontSize = 14.sp,
+                                                        fontFamily = InterFontFamily
+                                                    )
+                                                },
+                                                textStyle = LocalTextStyle.current.copy(
+                                                    fontSize = 16.sp,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Normal
+                                                ),
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(
+                                                    capitalization = KeyboardCapitalization.Words,
+                                                    imeAction = ImeAction.Done
+                                                ),
+                                                keyboardActions = KeyboardActions(onDone = { advanceStep() }),
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = flatFieldColors,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("register_surname_input")
+                                            )
+                                        }
+                                    } else {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = firstName,
+                                                onValueChange = {
+                                                    firstName = it
+                                                    if (error.isNotBlank()) error = ""
+                                                },
+                                                label = {
+                                                    Text(
+                                                        "First name",
+                                                        fontSize = 14.sp,
+                                                        fontFamily = InterFontFamily
+                                                    )
+                                                },
+                                                textStyle = LocalTextStyle.current.copy(
+                                                    fontSize = 16.sp,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Normal
+                                                ),
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(
+                                                    capitalization = KeyboardCapitalization.Words,
+                                                    imeAction = ImeAction.Next
+                                                ),
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = flatFieldColors,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("register_first_name_input")
+                                            )
+
+                                            OutlinedTextField(
+                                                value = secondName,
+                                                onValueChange = { secondName = it },
+                                                label = {
+                                                    Text(
+                                                        "Second name (optional)",
+                                                        fontSize = 14.sp,
+                                                        fontFamily = InterFontFamily
+                                                    )
+                                                },
+                                                textStyle = LocalTextStyle.current.copy(
+                                                    fontSize = 16.sp,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Normal
+                                                ),
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(
+                                                    capitalization = KeyboardCapitalization.Words,
+                                                    imeAction = ImeAction.Done
+                                                ),
+                                                keyboardActions = KeyboardActions(onDone = { advanceStep() }),
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = flatFieldColors,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("register_surname_input")
+                                            )
+                                        }
                                     }
-                                    .padding(vertical = 10.dp, horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(c.flag, fontSize = 20.sp, fontFamily = InterFontFamily)
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Text(c.name, color = AuthTextPrimary, fontSize = 15.sp, fontFamily = InterFontFamily, fontWeight = FontWeight.Normal)
+                                }
+                            }
+
+                            // PAGE 2: LOCATIONS
+                            1 -> {
+                                Text(
+                                    text = "Where are you located?",
+                                    fontSize = 24.sp,
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AuthTextPrimary,
+                                    modifier = Modifier.testTag("register_step_title")
+                                )
+                                Text(
+                                    text = "Select your country and enter your city or region.",
+                                    fontSize = 14.sp,
+                                    fontFamily = InterFontFamily,
+                                    color = AuthTextSecondary
+                                )
+
+                                Spacer(modifier = Modifier.height(4.dp))
+
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "Country / Nationality",
+                                        fontSize = 13.sp,
+                                        fontFamily = InterFontFamily,
+                                        fontWeight = FontWeight.Medium,
+                                        color = AuthTextSecondary
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 54.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .border(1.dp, hairlineColor, RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                countrySearch = ""
+                                                showCountrySheet = true
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                                            .testTag("register_country_selector"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = selectedCountry.flag,
+                                                fontSize = 20.sp,
+                                                fontFamily = InterFontFamily
+                                            )
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Text(
+                                                text = selectedCountry.name,
+                                                color = AuthTextPrimary,
+                                                fontSize = 16.sp,
+                                                fontFamily = InterFontFamily,
+                                                fontWeight = FontWeight.Normal
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Default.KeyboardArrowDown,
+                                            contentDescription = "Select country",
+                                            tint = AuthTextSecondary
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = region,
+                                    onValueChange = {
+                                        region = it
+                                        if (error.isNotBlank()) error = ""
+                                    },
+                                    label = {
+                                        Text(
+                                            "City or region",
+                                            fontSize = 14.sp,
+                                            fontFamily = InterFontFamily
+                                        )
+                                    },
+                                    placeholder = {
+                                        Text(
+                                            "e.g. Dar es Salaam",
+                                            color = AuthTextSecondary,
+                                            fontSize = 15.sp,
+                                            fontFamily = InterFontFamily
+                                        )
+                                    },
+                                    textStyle = LocalTextStyle.current.copy(
+                                        fontSize = 16.sp,
+                                        fontFamily = InterFontFamily,
+                                        fontWeight = FontWeight.Normal
+                                    ),
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(
+                                        capitalization = KeyboardCapitalization.Words,
+                                        imeAction = ImeAction.Done
+                                    ),
+                                    keyboardActions = KeyboardActions(onDone = { advanceStep() }),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = flatFieldColors,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("register_region_input")
+                                )
+                            }
+
+                            // PAGE 3: GENDER AND BIRTH
+                            2 -> {
+                                Text(
+                                    text = "Birthday & gender",
+                                    fontSize = 24.sp,
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AuthTextPrimary,
+                                    modifier = Modifier.testTag("register_step_title")
+                                )
+                                Text(
+                                    text = "Choose your date of birth and gender. You can change who sees this on your profile later.",
+                                    fontSize = 14.sp,
+                                    fontFamily = InterFontFamily,
+                                    color = AuthTextSecondary,
+                                    lineHeight = 20.sp
+                                )
+
+                                Spacer(modifier = Modifier.height(4.dp))
+
+                                // Date of birth section (flat outlined selectors)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Birthday",
+                                            fontSize = 13.sp,
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = AuthTextSecondary
+                                        )
+                                        Text(
+                                            text = "$ageYears years old",
+                                            fontSize = 13.sp,
+                                            fontFamily = InterFontFamily,
+                                            fontWeight = FontWeight.Medium,
+                                            color = AuthBluePrimary
+                                        )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        // Day Selector
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 50.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .border(1.dp, hairlineColor, RoundedCornerShape(12.dp))
+                                                    .clickable { showDayMenu = true }
+                                                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                                                    .testTag("register_dob_day"),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = day.toString(),
+                                                    color = AuthTextPrimary,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 15.sp
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.ArrowDropDown,
+                                                    contentDescription = "Select day",
+                                                    tint = AuthTextSecondary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = showDayMenu,
+                                                onDismissRequest = { showDayMenu = false },
+                                                modifier = Modifier
+                                                    .background(flatSurface)
+                                                    .heightIn(max = 260.dp)
+                                            ) {
+                                                (1..maxDayInMonth).forEach { d ->
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                d.toString(),
+                                                                color = AuthTextPrimary,
+                                                                fontFamily = InterFontFamily,
+                                                                fontWeight = FontWeight.Medium
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            day = d
+                                                            showDayMenu = false
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        // Month Selector
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 50.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .border(1.dp, hairlineColor, RoundedCornerShape(12.dp))
+                                                    .clickable { showMonthMenu = true }
+                                                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                                                    .testTag("register_dob_month"),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = months[(month - 1).coerceIn(0, 11)],
+                                                    color = AuthTextPrimary,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 15.sp
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.ArrowDropDown,
+                                                    contentDescription = "Select month",
+                                                    tint = AuthTextSecondary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = showMonthMenu,
+                                                onDismissRequest = { showMonthMenu = false },
+                                                modifier = Modifier
+                                                    .background(flatSurface)
+                                                    .heightIn(max = 260.dp)
+                                            ) {
+                                                months.forEachIndexed { idx, m ->
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                m,
+                                                                color = AuthTextPrimary,
+                                                                fontFamily = InterFontFamily,
+                                                                fontWeight = FontWeight.Medium
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            month = idx + 1
+                                                            showMonthMenu = false
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        // Year Selector
+                                        Box(modifier = Modifier.weight(1.1f)) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 50.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .border(1.dp, hairlineColor, RoundedCornerShape(12.dp))
+                                                    .clickable { showYearMenu = true }
+                                                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                                                    .testTag("register_dob_year"),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = year.toString(),
+                                                    color = AuthTextPrimary,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 15.sp
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.ArrowDropDown,
+                                                    contentDescription = "Select year",
+                                                    tint = AuthTextSecondary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            DropdownMenu(
+                                                expanded = showYearMenu,
+                                                onDismissRequest = { showYearMenu = false },
+                                                modifier = Modifier
+                                                    .background(flatSurface)
+                                                    .heightIn(max = 260.dp)
+                                            ) {
+                                                (2012 downTo 1920).forEach { y ->
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                y.toString(),
+                                                                color = AuthTextPrimary,
+                                                                fontFamily = InterFontFamily,
+                                                                fontWeight = FontWeight.Medium
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            year = y
+                                                            showYearMenu = false
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Gender section (full-flat divider-separated radio rows like Facebook)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "Gender",
+                                        fontSize = 13.sp,
+                                        fontFamily = InterFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = AuthTextSecondary
+                                    )
+
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .border(1.dp, hairlineColor, RoundedCornerShape(12.dp))
+                                    ) {
+                                        listOf("Female", "Male").forEachIndexed { idx, opt ->
+                                            val isSel = gender == opt
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 54.dp)
+                                                    .clickable {
+                                                        gender = opt
+                                                        if (error.isNotBlank()) error = ""
+                                                    }
+                                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                                    .testTag("register_gender_${opt.lowercase()}"),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = opt,
+                                                    color = AuthTextPrimary,
+                                                    fontSize = 16.sp,
+                                                    fontFamily = InterFontFamily,
+                                                    fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                                RadioButton(
+                                                    selected = isSel,
+                                                    onClick = {
+                                                        gender = opt
+                                                        if (error.isNotBlank()) error = ""
+                                                    },
+                                                    colors = RadioButtonDefaults.colors(
+                                                        selectedColor = AuthBluePrimary,
+                                                        unselectedColor = AuthTextSecondary
+                                                    )
+                                                )
+                                            }
+                                            if (idx == 0) {
+                                                HorizontalDivider(color = hairlineColor, thickness = 1.dp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // PAGE 4: EMAIL AND PASSWORD + SIGN UP
+                            else -> {
+                                Text(
+                                    text = "Create your login",
+                                    fontSize = 24.sp,
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AuthTextPrimary,
+                                    modifier = Modifier.testTag("register_step_title")
+                                )
+                                Text(
+                                    text = "Enter your email address and create a password with at least 6 characters.",
+                                    fontSize = 14.sp,
+                                    fontFamily = InterFontFamily,
+                                    color = AuthTextSecondary,
+                                    lineHeight = 20.sp
+                                )
+
+                                Spacer(modifier = Modifier.height(4.dp))
+
+                                OutlinedTextField(
+                                    value = email,
+                                    onValueChange = {
+                                        email = it.replace(" ", "").lowercase()
+                                        if (error.isNotBlank()) error = ""
+                                    },
+                                    label = {
+                                        Text(
+                                            "Email address",
+                                            fontSize = 14.sp,
+                                            fontFamily = InterFontFamily
+                                        )
+                                    },
+                                    textStyle = LocalTextStyle.current.copy(
+                                        fontSize = 16.sp,
+                                        fontFamily = InterFontFamily,
+                                        fontWeight = FontWeight.Normal
+                                    ),
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Email,
+                                        imeAction = ImeAction.Next
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = flatFieldColors,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("register_email_input")
+                                )
+
+                                OutlinedTextField(
+                                    value = password,
+                                    onValueChange = {
+                                        password = it
+                                        if (error.isNotBlank()) error = ""
+                                    },
+                                    label = {
+                                        Text(
+                                            "Password (min 6 characters)",
+                                            fontSize = 14.sp,
+                                            fontFamily = InterFontFamily
+                                        )
+                                    },
+                                    textStyle = LocalTextStyle.current.copy(
+                                        fontSize = 16.sp,
+                                        fontFamily = InterFontFamily,
+                                        fontWeight = FontWeight.Normal
+                                    ),
+                                    singleLine = true,
+                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showPassword = !showPassword }) {
+                                            Icon(
+                                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                contentDescription = if (showPassword) "Hide password" else "Show password",
+                                                tint = AuthTextSecondary
+                                            )
+                                        }
+                                    },
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Password,
+                                        imeAction = ImeAction.Done
+                                    ),
+                                    keyboardActions = KeyboardActions(onDone = { submitSignup() }),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = flatFieldColors,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("register_password_input")
+                                )
+
+                                Text(
+                                    text = "By tapping Sign Up, you agree to our Terms, Privacy Policy and Cookies Policy.",
+                                    fontSize = 12.sp,
+                                    fontFamily = InterFontFamily,
+                                    color = AuthTextSecondary,
+                                    lineHeight = 17.sp
+                                )
                             }
                         }
+                    }
+                }
+
+                if (error.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = error,
+                        color = AppColors.dangerText,
+                        fontSize = 13.sp,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                // Primary Full-Width Pill Action Button ("Next" for steps 1..3, "Sign Up" for step 4)
+                if (currentStep < totalSteps - 1) {
+                    Button(
+                        onClick = advanceStep,
+                        shape = RoundedCornerShape(26.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AuthBluePrimary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("register_next_btn")
+                    ) {
+                        Text(
+                            text = "Next",
+                            fontSize = 16.sp,
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = submitSignup,
+                        enabled = !loading,
+                        shape = RoundedCornerShape(26.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AuthBluePrimary,
+                            disabledContainerColor = AuthBluePrimary.copy(alpha = 0.6f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("register_submit_btn")
+                    ) {
+                        if (loading) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Creating account...",
+                                fontSize = 16.sp,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        } else {
+                            Text(
+                                text = "Sign Up",
+                                fontSize = 16.sp,
+                                fontFamily = InterFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom Flat "Already have an account?" Anchor
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 16.dp, top = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Already have an account?",
+                fontSize = 14.sp,
+                color = AuthBluePrimary,
+                fontFamily = InterFontFamily,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = !loading) { onBackToLogin() }
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .testTag("register_already_have_account_btn")
+            )
+        }
+    }
+
+    // Flat Bottom Sheet Country Picker
+    if (showCountrySheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showCountrySheet = false },
+            containerColor = flatSurface,
+            dragHandle = { BottomSheetDefaults.DragHandle(color = hairlineColor) }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 20.dp)
+            ) {
+                Text(
+                    text = "Select Country",
+                    fontFamily = InterFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 20.sp,
+                    color = AuthTextPrimary
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = countrySearch,
+                    onValueChange = { countrySearch = it },
+                    placeholder = {
+                        Text(
+                            "Search country...",
+                            color = AuthTextSecondary,
+                            fontSize = 14.sp,
+                            fontFamily = InterFontFamily
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = AuthTextSecondary
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = flatFieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                val filteredCountries = remember(countrySearch) {
+                    val q = countrySearch.trim().lowercase()
+                    if (q.isBlank()) COUNTRIES_LIST
+                    else COUNTRIES_LIST.filter { it.name.lowercase().contains(q) }
+                }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                ) {
+                    items(filteredCountries, key = { it.code }) { c ->
+                        val isSelected = c.code == selectedCountry.code
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                                .clickable {
+                                    selectedCountry = c
+                                    showCountrySheet = false
+                                }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(c.flag, fontSize = 20.sp, fontFamily = InterFontFamily)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = c.name,
+                                    color = AuthTextPrimary,
+                                    fontSize = 15.sp,
+                                    fontFamily = InterFontFamily,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Selected",
+                                    tint = AuthBluePrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = hairlineColor.copy(alpha = 0.5f), thickness = 1.dp)
                     }
                 }
             }

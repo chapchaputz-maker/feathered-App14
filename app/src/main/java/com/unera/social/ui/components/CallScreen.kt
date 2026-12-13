@@ -29,6 +29,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import com.unera.social.data.audio.CallAudioEngine
+import com.unera.social.service.IncomingRingtonePlayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -90,7 +91,7 @@ fun CallScreen(
     remoteStreamUrl: String? = null,
     micOn: Boolean = true,
     camOn: Boolean = true,
-    speakerOn: Boolean = true,
+    speakerOn: Boolean? = null,
     onAccept: (() -> Unit)? = null,
     onDecline: (() -> Unit)? = null,
     onHangup: () -> Unit,
@@ -118,11 +119,28 @@ fun CallScreen(
     val showVideo = mode == CallMode.VIDEO
     val isIncoming = phase == CallPhase.INCOMING
     val isActive = phase == CallPhase.ACTIVE
-    val isConnecting = phase == CallPhase.CONNECTING || phase == CallPhase.OUTGOING
-    val canSwap = showVideo && onSwap != null
+    val canSwap = showVideo
 
-    var internalMicOn by remember { mutableStateOf(micOn) }
-    var internalSpeakerOn by remember { mutableStateOf(speakerOn) }
+    var internalMicOn by remember(open) { mutableStateOf(micOn) }
+    var internalCamOn by remember(open, mode) { mutableStateOf(camOn) }
+    var internalFrontCam by remember(open, mode) { mutableStateOf(true) }
+    var internalSwapped by remember(open, mode) { mutableStateOf(swapped) }
+    var internalSpeakerOn by remember(open, mode) { mutableStateOf(speakerOn ?: showVideo) }
+
+    LaunchedEffect(micOn) { internalMicOn = micOn }
+    LaunchedEffect(camOn) { internalCamOn = camOn }
+    LaunchedEffect(swapped) { internalSwapped = swapped }
+    LaunchedEffect(speakerOn) {
+        if (speakerOn != null) internalSpeakerOn = speakerOn
+    }
+
+    LaunchedEffect(open, phase, peerName, mode) {
+        if (open && phase == CallPhase.INCOMING) {
+            IncomingRingtonePlayer.start(context, "$peerName:${mode.name}")
+        } else {
+            IncomingRingtonePlayer.stop()
+        }
+    }
 
     LaunchedEffect(open, mode, phase) {
         if (open && (phase == CallPhase.ACTIVE || phase == CallPhase.OUTGOING || phase == CallPhase.CONNECTING)) {
@@ -136,18 +154,19 @@ fun CallScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            IncomingRingtonePlayer.stop()
             CallAudioEngine.endCallSession()
         }
     }
 
     // Determine streams for full and small picture-in-picture video
     val effectiveRemoteStream = remoteStreamUrl ?: (if (showVideo && isActive) peerAvatar else null)
-    val effectiveLocalStream = localStreamUrl ?: (if (showVideo && camOn) "local_preview" else null)
+    val effectiveLocalStream = localStreamUrl ?: (if (showVideo && internalCamOn) "local_preview" else null)
 
-    val fullStream = if (swapped) effectiveLocalStream else effectiveRemoteStream
-    val smallStream = if (swapped) effectiveRemoteStream else effectiveLocalStream
+    val fullStream = if (internalSwapped) effectiveLocalStream else effectiveRemoteStream
+    val smallStream = if (internalSwapped) effectiveRemoteStream else effectiveLocalStream
 
-    val showFullVideo = showVideo && fullStream != null && (swapped || isActive)
+    val showFullVideo = showVideo && fullStream != null && (internalSwapped || isActive)
     val showSmallVideo = showVideo && smallStream != null
 
     val sub = subtitle ?: when (phase) {
@@ -217,11 +236,15 @@ fun CallScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable(enabled = canSwap) { onSwap?.invoke() }
+                        .clickable(enabled = canSwap) {
+                            internalSwapped = !internalSwapped
+                            onSwap?.invoke()
+                        }
                 ) {
                     VideoStreamView(
                         streamSource = fullStream,
-                        isLocal = swapped,
+                        isLocal = internalSwapped,
+                        isFrontCamera = internalFrontCam,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -251,9 +274,37 @@ fun CallScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(top = 70.dp, start = 20.dp, end = 20.dp),
+                    .padding(top = 64.dp, start = 20.dp, end = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                if (isIncoming) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .padding(bottom = 16.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(20.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("call_incoming_badge")
+                    ) {
+                        Icon(
+                            imageVector = if (showVideo) Icons.Default.Videocam else Icons.Default.Call,
+                            contentDescription = null,
+                            tint = Color(0xFF4ADE80),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (showVideo) "Incoming Video Call" else "Incoming Voice Call",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontFamily = InterFontFamily,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
                 AvatarCircle(
                     src = peerAvatar,
                     name = peerName
@@ -310,12 +361,16 @@ fun CallScreen(
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black.copy(alpha = 0.65f))
                         .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
-                        .clickable(enabled = canSwap) { onSwap?.invoke() }
+                        .clickable(enabled = canSwap) {
+                            internalSwapped = !internalSwapped
+                            onSwap?.invoke()
+                        }
                         .testTag("call_small_video_preview")
                 ) {
                     VideoStreamView(
                         streamSource = smallStream,
-                        isLocal = !swapped,
+                        isLocal = !internalSwapped,
+                        isFrontCamera = internalFrontCam,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -360,15 +415,21 @@ fun CallScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 430.dp),
-                        horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally),
+                        horizontalArrangement = Arrangement.spacedBy(
+                            if (showVideo) 14.dp else 20.dp,
+                            Alignment.CenterHorizontally
+                        ),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (showVideo) {
                             // Camera Toggle
                             CallIconBtn(
-                                icon = if (camOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
-                                onClick = onToggleCam,
-                                muted = !camOn,
+                                icon = if (internalCamOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                onClick = {
+                                    internalCamOn = !internalCamOn
+                                    onToggleCam()
+                                },
+                                muted = !internalCamOn,
                                 label = "Camera",
                                 testTag = "call_cam_btn"
                             )
@@ -376,24 +437,27 @@ fun CallScreen(
                             // Flip Camera
                             CallIconBtn(
                                 icon = Icons.Default.Refresh,
-                                onClick = { onFlipCamera?.invoke() },
+                                onClick = {
+                                    internalFrontCam = !internalFrontCam
+                                    onFlipCamera?.invoke()
+                                },
                                 label = "Flip camera",
                                 testTag = "call_flip_cam_btn"
                             )
-                        } else {
-                            // Speaker Toggle
-                            CallIconBtn(
-                                icon = if (internalSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
-                                onClick = {
-                                    internalSpeakerOn = !internalSpeakerOn
-                                    CallAudioEngine.setSpeakerphoneOn(internalSpeakerOn)
-                                    onToggleSpeaker()
-                                },
-                                muted = !internalSpeakerOn,
-                                label = "Speaker",
-                                testTag = "call_speaker_btn"
-                            )
                         }
+
+                        // Speaker Toggle (available for both voice & video calls)
+                        CallIconBtn(
+                            icon = if (internalSpeakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                            onClick = {
+                                internalSpeakerOn = !internalSpeakerOn
+                                CallAudioEngine.setSpeakerphoneOn(internalSpeakerOn)
+                                onToggleSpeaker()
+                            },
+                            muted = !internalSpeakerOn,
+                            label = "Speaker",
+                            testTag = "call_speaker_btn"
+                        )
 
                         // Microphone Toggle
                         CallIconBtn(
@@ -418,18 +482,6 @@ fun CallScreen(
                         )
                     }
                 }
-
-                if (isConnecting) {
-                    Spacer(modifier = Modifier.height(24.dp))
-                    Text(
-                        text = "If it doesn’t connect, it may need TURN later.",
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 12.sp,
-                        fontFamily = InterFontFamily,
-                        fontWeight = FontWeight.Normal,
-                        textAlign = TextAlign.Center
-                    )
-                }
             }
         }
     }
@@ -449,7 +501,7 @@ fun CallScreen(
     remoteStreamUrl: String? = null,
     micOn: Boolean = true,
     camOn: Boolean = true,
-    speakerOn: Boolean = true,
+    speakerOn: Boolean? = null,
     onAccept: (() -> Unit)? = null,
     onDecline: (() -> Unit)? = null,
     onHangup: () -> Unit,
@@ -595,6 +647,7 @@ private fun CallIconBtn(
 private fun VideoStreamView(
     streamSource: String?,
     isLocal: Boolean,
+    isFrontCamera: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     if (streamSource != null && streamSource.startsWith("http")) {
@@ -605,18 +658,7 @@ private fun VideoStreamView(
             modifier = modifier
         )
     } else {
-        // High-fidelity active stream simulation with dynamic gradient motion
-        val infiniteTransition = rememberInfiniteTransition(label = "StreamGlowTransition")
-        val shift by infiniteTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 4000, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "Shift"
-        )
-
+        // High-fidelity active stream gradient backdrop
         Box(
             modifier = modifier.background(
                 Brush.linearGradient(
@@ -648,7 +690,16 @@ private fun VideoStreamView(
                     )
                 }
 
-                if (!isLocal) {
+                if (isLocal) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (isFrontCamera) "Front" else "Rear",
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 11.sp,
+                        fontFamily = InterFontFamily,
+                        fontWeight = FontWeight.Medium
+                    )
+                } else {
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
                         text = "Live Video Connected",

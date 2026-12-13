@@ -13,6 +13,9 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.unera.social.data.FcmTokenManager
 import com.unera.social.data.UserSessionManager
+import com.unera.social.service.IncomingCallCoordinator
+import com.unera.social.service.IncomingCallNotificationManager
+import com.unera.social.service.IncomingRingtonePlayer
 import java.util.concurrent.atomic.AtomicInteger
 
 class FeatheredFirebaseMessagingService : FirebaseMessagingService() {
@@ -71,6 +74,31 @@ class FeatheredFirebaseMessagingService : FirebaseMessagingService() {
             TAG,
             "FCM message received: type=$type, groupKey=$groupKey, entityType=$entityType, entityId=$entityId, parentId=$parentId, actorId=$actorId"
         )
+
+        if (IncomingCallCoordinator.isCallCancellationFcmPayload(data)) {
+            val cancelledCallId = IncomingCallCoordinator.extractCallIdFromFcm(data)
+            IncomingRingtonePlayer.stop()
+            IncomingCallNotificationManager.dismiss(applicationContext)
+            if (cancelledCallId.isNotBlank()) {
+                IncomingCallCoordinator.emitCallCancelled(cancelledCallId)
+            }
+            return
+        }
+
+        if (IncomingCallCoordinator.isIncomingCallFcmPayload(data)) {
+            val incomingCall = IncomingCallCoordinator.parseIncomingCallFromFcm(
+                data = data,
+                fallbackTitle = remoteMessage.notification?.title,
+                fallbackBody = remoteMessage.notification?.body
+            )
+            if (incomingCall != null) {
+                IncomingCallCoordinator.emitIncomingCall(incomingCall)
+                if (!IncomingCallCoordinator.isAppInForeground) {
+                    IncomingCallNotificationManager.showIncomingCallNotification(applicationContext, incomingCall)
+                }
+                return
+            }
+        }
 
         showGroupedNotification(
             title = title,

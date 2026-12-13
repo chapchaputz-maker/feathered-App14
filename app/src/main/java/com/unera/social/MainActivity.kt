@@ -1,6 +1,7 @@
 package com.unera.social
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -62,6 +63,8 @@ import com.unera.social.ui.navigation.LocalSmartNavigationController
 import com.unera.social.ui.navigation.destinationContentTransform
 import com.unera.social.ui.navigation.isReducedMotionEnabled
 import com.unera.social.ui.screens.*
+import com.unera.social.service.IncomingCallCoordinator
+import com.unera.social.service.IncomingCallNotificationManager
 import com.unera.social.ui.theme.AppColors
 import com.unera.social.ui.theme.FeatheredTheme
 import com.unera.social.ui.theme.ThemePreferences
@@ -69,6 +72,8 @@ import android.net.Uri
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val pendingCallIntentState = mutableStateOf<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -77,19 +82,38 @@ class MainActivity : ComponentActivity() {
             defaultHandler?.uncaughtException(thread, throwable)
         }
         FcmTokenManager.createNotificationChannel(this)
+        IncomingCallNotificationManager.ensureCallChannel(this)
         ThemePreferences.init(this)
+        pendingCallIntentState.value = intent
         enableEdgeToEdge()
         setContent {
             FeatheredTheme {
-                FeatheredApp()
+                FeatheredApp(pendingIntent = pendingCallIntentState.value)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingCallIntentState.value = intent
+    }
+
+    override fun onStart() {
+        super.onStart()
+        IncomingCallCoordinator.onActivityStarted()
+    }
+
+    override fun onStop() {
+        IncomingCallCoordinator.onActivityStopped()
+        super.onStop()
     }
 }
 
 @Composable
 fun FeatheredApp(
-    viewModel: FeatheredViewModel = viewModel()
+    viewModel: FeatheredViewModel = viewModel(),
+    pendingIntent: Intent? = null
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val navLoadingState by viewModel.navigationController.state.collectAsState()
@@ -98,6 +122,29 @@ fun FeatheredApp(
     val context = LocalContext.current
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
     var showSplash by remember { mutableStateOf(true) }
+
+    LaunchedEffect(pendingIntent, uiState.isLoggedIn, uiState.isGuest) {
+        if (pendingIntent != null && uiState.isLoggedIn && !uiState.isGuest) {
+            val extracted = IncomingCallCoordinator.extractCallFromIntent(pendingIntent)
+            if (extracted != null) {
+                val (action, call) = extracted
+                viewModel.handleIncomingCallIntent(call, action)
+                IncomingCallCoordinator.clearCallExtras(pendingIntent)
+            }
+        }
+    }
+
+    LaunchedEffect(uiState.activeCall != null) {
+        val hasCall = uiState.activeCall != null
+        if (hasCall) {
+            showSplash = false
+        }
+        val activity = context as? ComponentActivity
+        if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            activity.setShowWhenLocked(hasCall)
+            activity.setTurnScreenOn(hasCall)
+        }
+    }
 
     LaunchedEffect(uiState.isLoggedIn, uiState.currentUser.id) {
         if (!uiState.isLoggedIn && uiState.currentUser.id <= 0L) {
@@ -109,6 +156,42 @@ fun FeatheredApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         Log.d("FeatheredApp", "POST_NOTIFICATIONS permission granted: $isGranted")
+    }
+
+    val callPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] != false
+        if (!micGranted) {
+            Toast.makeText(
+                context,
+                "Microphone permission is required for voice and video calls.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+    var lastRequestedCallPermId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(uiState.activeCall?.callId, uiState.activeCall?.phase) {
+        val activeCall = uiState.activeCall
+        if (activeCall == null) {
+            lastRequestedCallPermId = null
+            return@LaunchedEffect
+        }
+        if (activeCall.phase != "incoming" && lastRequestedCallPermId != activeCall.callId) {
+            val needed = buildList {
+                add(Manifest.permission.RECORD_AUDIO)
+                if (activeCall.mode.equals("video", ignoreCase = true)) {
+                    add(Manifest.permission.CAMERA)
+                }
+            }.filter { perm ->
+                ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED
+            }
+            if (needed.isNotEmpty()) {
+                lastRequestedCallPermId = activeCall.callId
+                callPermissionsLauncher.launch(needed.toTypedArray())
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -1387,6 +1470,7 @@ fun FeatheredApp(
             phase = CallPhase.fromString(call.phase),
             peerName = call.peerName,
             peerAvatar = call.peerAvatar,
+            speakerOn = call.mode.equals("video", ignoreCase = true),
             onAccept = { viewModel.acceptIncomingCall() },
             onDecline = { viewModel.declineIncomingCall() },
             onHangup = { viewModel.hangupCall() },

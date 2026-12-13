@@ -102,4 +102,79 @@ object ChatMessageUtils {
         }
         return hasSymbolOrEmoji
     }
+
+    data class ConversationMergeResult(
+        val conversations: List<com.unera.social.model.Conversation>,
+        val remappedActiveConversationId: String?,
+        val migratedIdPairs: Map<String, String>
+    )
+
+    /**
+     * Merges freshly fetched server conversations with existing local state so that:
+     * 1. Newly started local conversations (rawConversationId <= 0, e.g. "conv_99") are preserved
+     *    across background polls even before the first message is sent.
+     * 2. Once the server assigns a real numeric ID (e.g. "42") for that participant,
+     *    activeConversationId and draft keys migrate seamlessly from "conv_99" -> "42"
+     *    and local/optimistic messages are retained.
+     */
+    fun mergeConversationsPreservingPending(
+        liveConversations: List<com.unera.social.model.Conversation>,
+        existingConversations: List<com.unera.social.model.Conversation>,
+        activeConversationId: String?,
+        draftConversationIds: Set<String> = emptySet()
+    ): ConversationMergeResult {
+        val migratedIds = mutableMapOf<String, String>()
+        var nextActiveId = activeConversationId
+
+        val mergedLive = liveConversations.map { liveConv ->
+            val match = existingConversations.find { ex ->
+                ex.id == liveConv.id ||
+                    (ex.rawConversationId > 0L && ex.rawConversationId == liveConv.rawConversationId) ||
+                    (liveConv.participant.id > 0L && ex.participant.id == liveConv.participant.id)
+            }
+            if (match != null && match.id != liveConv.id) {
+                migratedIds[match.id] = liveConv.id
+                if (activeConversationId == match.id) {
+                    nextActiveId = liveConv.id
+                }
+            }
+            liveConv
+        }
+
+        val liveParticipantIds = mergedLive.mapNotNull { it.participant.id.takeIf { id -> id > 0L } }.toSet()
+        val liveIds = mergedLive.map { it.id }.toSet()
+
+        val pendingLocal = existingConversations.filter { ex ->
+            val alreadyInLive = ex.id in liveIds ||
+                (ex.participant.id > 0L && ex.participant.id in liveParticipantIds)
+            if (alreadyInLive) return@filter false
+
+            val isActive = ex.id == nextActiveId
+            val isUnpersistedNewChat = ex.rawConversationId <= 0L &&
+                (ex.id.startsWith("conv_") || ex.messages.isNotEmpty() || ex.id in draftConversationIds)
+            isActive || isUnpersistedNewChat
+        }
+
+        val combined = (pendingLocal + mergedLive).distinctBy {
+            if (it.participant.id > 0L) it.participant.id else it.id
+        }
+
+        return ConversationMergeResult(
+            conversations = combined,
+            remappedActiveConversationId = nextActiveId,
+            migratedIdPairs = migratedIds
+        )
+    }
+
+    fun findConversationByIdOrParticipant(
+        conversations: List<com.unera.social.model.Conversation>,
+        convId: String
+    ): com.unera.social.model.Conversation? {
+        conversations.find { it.id == convId }?.let { return it }
+        val participantId = convId.removePrefix("conv_").toLongOrNull()
+        if (participantId != null && participantId > 0L) {
+            conversations.find { it.participant.id == participantId }?.let { return it }
+        }
+        return null
+    }
 }

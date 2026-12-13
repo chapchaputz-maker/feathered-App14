@@ -34,6 +34,10 @@ import com.unera.social.data.ChatMediaStorageManager
 import com.unera.social.data.SavedPostsManager
 import com.unera.social.data.SmartNavigationCache
 import com.unera.social.model.*
+import com.unera.social.service.IncomingCallCoordinator
+import com.unera.social.service.IncomingCallNotificationManager
+import com.unera.social.service.IncomingCallSignalEvent
+import com.unera.social.service.IncomingRingtonePlayer
 import com.unera.social.service.VideoUploadKeepAliveService
 import com.unera.social.ui.components.PostUploadState
 import com.unera.social.ui.navigation.DestinationType
@@ -471,6 +475,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         refreshFeedAds()
         refreshLiveSongs()
         refreshNotifications()
+        observeIncomingCallSignalBus()
         if (_uiState.value.isLoggedIn && !_uiState.value.isGuest) {
             startNotificationsPolling()
         }
@@ -1042,8 +1047,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         val live = MessagesApiService.fetchConversations(uid, token)
                         reportProgress(0.85f)
                         if (live.isNotEmpty()) {
-                            MessagesCache.setCachedConversations(ctx, uid, live)
-                            _uiState.update { it.copy(conversations = live, isConversationsLoading = false) }
+                            applyLiveConversations(ctx, uid, live)
+                        } else {
+                            _uiState.update { it.copy(isConversationsLoading = false) }
                         }
                         true
                     }
@@ -3195,7 +3201,125 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
     private var inChatPollJob: Job? = null
     private var callEventPollJob: Job? = null
     private var callTimerJob: Job? = null
+    private var callSignalCollectorJob: Job? = null
     private var lastIncomingCallId: String? = null
+    private val handledIncomingCallIds = LinkedHashSet<String>()
+
+    private fun markCallHandled(callId: String) {
+        if (callId.isBlank()) return
+        handledIncomingCallIds.add(callId)
+        while (handledIncomingCallIds.size > 40) {
+            val first = handledIncomingCallIds.firstOrNull() ?: break
+            handledIncomingCallIds.remove(first)
+        }
+    }
+
+    private fun observeIncomingCallSignalBus() {
+        if (callSignalCollectorJob?.isActive == true) return
+        callSignalCollectorJob = viewModelScope.launch {
+            IncomingCallCoordinator.events.collect { event ->
+                when (event) {
+                    is IncomingCallSignalEvent.Incoming -> handleIncomingCallDetected(event.call)
+                    is IncomingCallSignalEvent.Answer -> handleIncomingCallIntent(event.call, IncomingCallCoordinator.ACTION_ANSWER_CALL)
+                    is IncomingCallSignalEvent.Cancelled -> {
+                        val active = _uiState.value.activeCall
+                        if (active != null && (event.callId.isBlank() || active.callId == event.callId)) {
+                            markCallHandled(active.callId)
+                            endCallInternal(logMissed = false)
+                        } else if (event.callId.isNotBlank()) {
+                            markCallHandled(event.callId)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingCallDetected(inc: IncomingCall) {
+        val state = _uiState.value
+        val curUid = state.currentUser.id
+        if (curUid <= 0L || state.isGuest || !state.isLoggedIn) return
+        if (inc.callerId > 0L && inc.callerId == curUid) return
+        if (inc.id in handledIncomingCallIds) return
+        if (state.activeCall != null) return
+
+        val context = getApplication<Application>().applicationContext
+        lastIncomingCallId = inc.id
+        _uiState.update { current ->
+            if (current.activeCall != null) return@update current
+            current.copy(
+                activeCall = ActiveCallState(
+                    callId = inc.id,
+                    peerId = inc.callerId,
+                    peerName = inc.callerName.ifBlank { "User" },
+                    peerAvatar = inc.callerAvatar,
+                    mode = inc.callType,
+                    phase = "incoming",
+                    isInitiator = false
+                )
+            )
+        }
+
+        startCallPolling(inc.id, inc.callerId)
+
+        if (!IncomingCallCoordinator.isAppInForeground) {
+            IncomingCallNotificationManager.showIncomingCallNotification(context, inc)
+        }
+    }
+
+    fun handleIncomingCallIntent(call: IncomingCall, action: String) {
+        val context = getApplication<Application>().applicationContext
+        val uid = _uiState.value.currentUser.id
+        if (uid <= 0L || _uiState.value.isGuest || !_uiState.value.isLoggedIn) return
+
+        IncomingRingtonePlayer.stop()
+        IncomingCallNotificationManager.dismiss(context)
+
+        when (action) {
+            IncomingCallCoordinator.ACTION_ANSWER_CALL -> {
+                markCallHandled(call.id)
+                lastIncomingCallId = call.id
+                val existing = _uiState.value.activeCall
+                val peerId = if (call.callerId > 0L) call.callerId else (existing?.peerId ?: 0L)
+                val alreadyActive = existing?.callId == call.id && existing.phase == "active"
+                _uiState.update { state ->
+                    state.copy(
+                        activeCall = ActiveCallState(
+                            callId = call.id,
+                            peerId = peerId,
+                            peerName = call.callerName.ifBlank { existing?.peerName ?: "User" },
+                            peerAvatar = call.callerAvatar ?: existing?.peerAvatar,
+                            mode = call.callType.ifBlank { existing?.mode ?: "voice" },
+                            phase = "active",
+                            isInitiator = false,
+                            seconds = existing?.seconds ?: 0
+                        )
+                    )
+                }
+                if (!alreadyActive) {
+                    startCallTimer()
+                }
+                startCallPolling(call.id, peerId)
+                val token = UserSessionManager.getAuthToken(context)
+                launchSafe {
+                    MessagesApiService.sendSignalWithRetry(
+                        callId = call.id,
+                        toUserId = peerId,
+                        type = "accept",
+                        payload = null,
+                        userId = uid,
+                        token = token,
+                        maxAttempts = 3
+                    )
+                }
+            }
+            IncomingCallCoordinator.ACTION_SHOW_INCOMING_CALL -> {
+                if (_uiState.value.activeCall == null && call.id !in handledIncomingCallIds) {
+                    handleIncomingCallDetected(call)
+                }
+            }
+        }
+    }
 
     fun startMessagingServices() {
         val context = getApplication<Application>().applicationContext
@@ -3243,33 +3367,37 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
         incomingCallJob?.cancel()
         incomingCallJob = viewModelScope.launch {
+            var missedRingPolls = 0
             while (true) {
-                delay(1200)
                 val curUid = _uiState.value.currentUser.id
                 val token = UserSessionManager.getAuthToken(context)
-                if (curUid > 0L && _uiState.value.isLoggedIn && _uiState.value.activeCall == null) {
-                    try {
-                        val inc = MessagesApiService.pollIncomingCall(curUid, token)
-                        if (inc != null && inc.id != lastIncomingCallId) {
-                            lastIncomingCallId = inc.id
-                            _uiState.update { state ->
-                                state.copy(
-                                    activeCall = ActiveCallState(
-                                        callId = inc.id,
-                                        peerId = inc.callerId,
-                                        peerName = inc.callerName,
-                                        peerAvatar = inc.callerAvatar,
-                                        mode = inc.callType,
-                                        phase = "incoming",
-                                        isInitiator = false
-                                    )
-                                )
+                val curState = _uiState.value
+                if (curUid > 0L && curState.isLoggedIn && !curState.isGuest) {
+                    val active = curState.activeCall
+                    if (active == null || active.phase == "incoming") {
+                        try {
+                            val inc = MessagesApiService.pollIncomingCall(curUid, token)
+                            if (inc != null) {
+                                missedRingPolls = 0
+                                if (active == null && inc.id != lastIncomingCallId && inc.id !in handledIncomingCallIds) {
+                                    handleIncomingCallDetected(inc)
+                                }
+                            } else if (active != null && active.phase == "incoming" && !active.callId.startsWith("fcm_call_")) {
+                                missedRingPolls++
+                                if (missedRingPolls >= 2) {
+                                    missedRingPolls = 0
+                                    markCallHandled(active.callId)
+                                    endCallInternal(logMissed = false)
+                                }
                             }
+                        } catch (_: Exception) {
+                            // ignore transient poll errors
                         }
-                    } catch (e: Exception) {
-                        // ignore
+                    } else {
+                        missedRingPolls = 0
                     }
                 }
+                delay(750)
             }
         }
     }
@@ -3329,6 +3457,75 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             .orEmpty()
     }
 
+    private fun applyLiveConversations(
+        context: Context,
+        uid: Long,
+        live: List<Conversation>
+    ): List<Conversation> {
+        var finalMerged: List<Conversation> = emptyList()
+        _uiState.update { state ->
+            val enriched = live.map { newConv ->
+                val existing = state.conversations.find {
+                    it.id == newConv.id ||
+                        (it.rawConversationId > 0 && it.rawConversationId == newConv.rawConversationId) ||
+                        (newConv.participant.id > 0L && it.participant.id == newConv.participant.id)
+                }
+                val diskMsgs = if (newConv.participant.id > 0L) {
+                    MessagesCache.getCachedMessages(context, uid, newConv.participant.id)
+                } else {
+                    emptyList()
+                }
+                val mergedMsgs = when {
+                    existing != null && existing.messages.isNotEmpty() && diskMsgs.isNotEmpty() ->
+                        mergeMessages(diskMsgs, existing.messages)
+                    existing != null && existing.messages.isNotEmpty() -> existing.messages
+                    else -> diskMsgs
+                }
+                var preview = sanitizeConversationPreview(newConv.lastMessage)
+                val lastCached = mergedMsgs.lastOrNull()
+                if (lastCached != null &&
+                    !com.unera.social.ui.components.ChatMessageUtils.shouldDisplayChatMessage(lastCached) &&
+                    com.unera.social.ui.components.ChatMessageUtils.isMissedCallPreviewText(preview)
+                ) {
+                    preview = ""
+                }
+                if (preview.isBlank()) {
+                    preview = latestVisiblePreview(mergedMsgs)
+                }
+                newConv.copy(
+                    lastMessage = preview,
+                    messages = mergedMsgs
+                )
+            }
+            val mergeResult = com.unera.social.ui.components.ChatMessageUtils.mergeConversationsPreservingPending(
+                liveConversations = enriched,
+                existingConversations = state.conversations,
+                activeConversationId = state.activeConversationId,
+                draftConversationIds = state.chatDrafts.keys + state.chatProductDrafts.keys
+            )
+            val updatedDrafts = state.chatDrafts.toMutableMap()
+            val updatedProductDrafts = state.chatProductDrafts.toMutableMap()
+            for ((oldId, newId) in mergeResult.migratedIdPairs) {
+                updatedDrafts.remove(oldId)?.let { draft ->
+                    if (!updatedDrafts.containsKey(newId)) updatedDrafts[newId] = draft
+                }
+                updatedProductDrafts.remove(oldId)?.let { prod ->
+                    if (!updatedProductDrafts.containsKey(newId)) updatedProductDrafts[newId] = prod
+                }
+            }
+            finalMerged = mergeResult.conversations
+            MessagesCache.setCachedConversations(context, uid, mergeResult.conversations.filter { it.rawConversationId > 0L })
+            state.copy(
+                conversations = mergeResult.conversations,
+                activeConversationId = mergeResult.remappedActiveConversationId,
+                chatDrafts = updatedDrafts,
+                chatProductDrafts = updatedProductDrafts,
+                isConversationsLoading = false
+            )
+        }
+        return finalMerged
+    }
+
     fun refreshConversations(silent: Boolean = false) {
         val uid = _uiState.value.currentUser.id
         if (uid <= 0L || _uiState.value.isGuest) return
@@ -3342,42 +3539,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         launchSafe {
             val live = MessagesApiService.fetchConversations(uid, token)
             if (live.isNotEmpty()) {
-                val enriched = live.map { newConv ->
-                    val existing = _uiState.value.conversations.find {
-                        it.id == newConv.id || (it.rawConversationId > 0 && it.rawConversationId == newConv.rawConversationId) || (it.participant.id == newConv.participant.id)
-                    }
-                    val cachedMsgs = if (existing != null && existing.messages.isNotEmpty()) {
-                        existing.messages
-                    } else if (newConv.participant.id > 0L) {
-                        MessagesCache.getCachedMessages(context, uid, newConv.participant.id)
-                    } else {
-                        emptyList()
-                    }
-                    var preview = sanitizeConversationPreview(newConv.lastMessage)
-                    val lastCached = cachedMsgs.lastOrNull()
-                    if (lastCached != null && !com.unera.social.ui.components.ChatMessageUtils.shouldDisplayChatMessage(lastCached) &&
-                        com.unera.social.ui.components.ChatMessageUtils.isMissedCallPreviewText(preview)
-                    ) {
-                        preview = ""
-                    }
-                    if (preview.isBlank()) {
-                        preview = latestVisiblePreview(cachedMsgs)
-                    }
-                    newConv.copy(
-                        lastMessage = preview,
-                        messages = cachedMsgs
-                    )
-                }
-                val distinctMerged = enriched.distinctBy {
-                    if (it.participant.id > 0L) it.participant.id else it.participant.name.trim().lowercase()
-                }
-                MessagesCache.setCachedConversations(context, uid, distinctMerged)
-                _uiState.update { state ->
-                    state.copy(
-                        conversations = distinctMerged,
-                        isConversationsLoading = false
-                    )
-                }
+                val distinctMerged = applyLiveConversations(context, uid, live)
 
                 // Backfill latest message for any top conversations whose API preview was blank
                 val needsLatest = distinctMerged.take(10).filter { it.lastMessage.isBlank() && it.rawConversationId > 0L }
@@ -3387,7 +3549,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                             val history = MessagesApiService.fetchMessageHistory(conv.rawConversationId, uid, token)
                             val latest = history.lastOrNull()
                             if (latest != null) {
-                                val latestPreview = formatMessagePreview(latest)
+                                val latestPreview = latestVisiblePreview(history)
                                 if (conv.participant.id > 0L) {
                                     MessagesCache.setCachedMessages(context, uid, conv.participant.id, history)
                                 }
@@ -3401,7 +3563,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                                             )
                                         } else c
                                     }
-                                    MessagesCache.setCachedConversations(context, uid, updated)
+                                    MessagesCache.setCachedConversations(context, uid, updated.filter { it.rawConversationId > 0L })
                                     state.copy(conversations = updated)
                                 }
                             }
@@ -3459,7 +3621,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val uid = _uiState.value.currentUser.id
         val token = UserSessionManager.getAuthToken(context)
 
-        val conv = _uiState.value.conversations.find { it.id == convId } ?: return
+        val conv = com.unera.social.ui.components.ChatMessageUtils.findConversationByIdOrParticipant(
+            _uiState.value.conversations,
+            convId
+        ) ?: return
+        val resolvedConvKey = conv.id
         val otherId = conv.participant.id
         val diskCachedMsgs = if (conv.messages.isEmpty() && uid > 0 && otherId > 0) {
             MessagesCache.getCachedMessages(context, uid, otherId)
@@ -3468,13 +3634,15 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val initialMsgs = if (conv.messages.isNotEmpty()) conv.messages else diskCachedMsgs
         val isBrandNewEmptyChat = conv.rawConversationId <= 0L && conv.lastMessage.isBlank() && initialMsgs.isEmpty()
-        val hasCachedChat = initialMsgs.isNotEmpty() || isBrandNewEmptyChat || SmartNavigationCache.hasVisited("conv:$convId")
+        val hasCachedChat = initialMsgs.isNotEmpty() || isBrandNewEmptyChat || SmartNavigationCache.hasVisited("conv:$resolvedConvKey")
 
         val commitOpen: (List<ChatMessage>, Long?) -> Unit = { msgsToShow, resolvedCid ->
-            SmartNavigationCache.markVisited("conv:$convId")
+            SmartNavigationCache.markVisited("conv:$resolvedConvKey")
+            var activeIdForPolling = resolvedConvKey
             _uiState.update { state ->
                 val updated = state.conversations.map {
-                    if (it.id == convId) {
+                    if (it.id == resolvedConvKey || (otherId > 0L && it.participant.id == otherId)) {
+                        activeIdForPolling = it.id
                         val merged = if (msgsToShow.isNotEmpty()) mergeMessages(it.messages, msgsToShow) else it.messages
                         it.copy(
                             unreadCount = 0,
@@ -3485,10 +3653,10 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 state.copy(
                     conversations = updated,
-                    activeConversationId = convId
+                    activeConversationId = activeIdForPolling
                 )
             }
-            startInChatPolling(convId, otherId, resolvedCid ?: conv.rawConversationId)
+            startInChatPolling(activeIdForPolling, otherId, resolvedCid ?: conv.rawConversationId)
         }
 
         navigationController.navigate(
@@ -3537,7 +3705,10 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val context = getApplication<Application>().applicationContext
         val uid = _uiState.value.currentUser.id
         val token = UserSessionManager.getAuthToken(context)
-        val conv = _uiState.value.conversations.find { it.id == convId } ?: return
+        val conv = com.unera.social.ui.components.ChatMessageUtils.findConversationByIdOrParticipant(
+            _uiState.value.conversations,
+            convId
+        ) ?: return
 
         // Start live in-chat polling
         inChatPollJob?.cancel()
@@ -3565,7 +3736,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                             if (history.isNotEmpty()) {
                                 _uiState.update { state ->
                                     val updatedConvs = state.conversations.map { c ->
-                                        if (c.id == convId) {
+                                        if (c.id == convId || (otherId > 0L && c.participant.id == otherId)) {
                                             val merged = mergeMessages(c.messages, history)
                                             MessagesCache.setCachedMessages(context, uid, otherId, merged)
                                             val latestPreview = latestVisiblePreview(merged)
@@ -3631,7 +3802,11 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val trimmed = text.trim()
         if (trimmed.isBlank() && attachments.isEmpty()) return
 
-        val conv = _uiState.value.conversations.find { it.id == convId } ?: return
+        val conv = com.unera.social.ui.components.ChatMessageUtils.findConversationByIdOrParticipant(
+            _uiState.value.conversations,
+            convId
+        ) ?: return
+        val targetConvId = conv.id
         val recipientId = conv.participant.id
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
@@ -3656,7 +3831,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         // Optimistic UI update
         _uiState.update { state ->
             val updated = state.conversations.map { c ->
-                if (c.id == convId) {
+                if (c.id == targetConvId || (recipientId > 0L && c.participant.id == recipientId)) {
                     val hideCallerMissedPreview = optimisticMsg.isCallMessage && optimisticMsg.isMissedCall
                     val preview = if (hideCallerMissedPreview) {
                         latestVisiblePreview(c.messages).ifBlank { sanitizeConversationPreview(c.lastMessage) }
@@ -3706,7 +3881,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 _uiState.update { state ->
                     val updated = state.conversations.map { c ->
-                        if (c.id == convId) {
+                        if (c.id == targetConvId || (recipientId > 0L && c.participant.id == recipientId)) {
                             val replaced = c.messages.map { if (it.id == tempId) finalServerMsg else it }
                             MessagesCache.setCachedMessages(context, uid, recipientId, replaced)
                             c.copy(messages = replaced)
@@ -3923,29 +4098,45 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             openAuth("login")
             return
         }
+        val resolvedUser = if (user.id > 0L) {
+            user
+        } else {
+            _uiState.value.users.find {
+                (user.username.isNotBlank() && it.username.equals(user.username, ignoreCase = true)) ||
+                    it.name.equals(user.name, ignoreCase = true)
+            } ?: user
+        }
+
         val existing = _uiState.value.conversations.find {
-            (user.id > 0L && it.participant.id == user.id) ||
-            it.participant.name.equals(user.name, ignoreCase = true)
+            (resolvedUser.id > 0L && it.participant.id == resolvedUser.id) ||
+                it.participant.name.equals(resolvedUser.name, ignoreCase = true)
         }
         val draftMessage = initialDraft?.takeIf { it.isNotBlank() }
             ?: product?.let { "Hello, I am interested in \"${it.title}\". Is it still available?" }
 
-        val targetConvId = existing?.id ?: "conv_${user.id}"
+        val targetConvId = existing?.id ?: "conv_${resolvedUser.id}"
+
+        if (_uiState.value.currentScreen != Screen.MESSAGES) {
+            pushBackStackCurrent()
+        }
 
         if (existing != null) {
             _uiState.update { state ->
                 state.copy(
+                    currentScreen = Screen.MESSAGES,
+                    activeConversationId = targetConvId,
                     selectedProductForDetail = null,
+                    canNavigateBack = navBackStack.isNotEmpty(),
+                    isReturningBack = false,
                     chatDrafts = if (draftMessage != null) state.chatDrafts + (targetConvId to draftMessage) else state.chatDrafts,
                     chatProductDrafts = if (product != null) state.chatProductDrafts + (targetConvId to product) else state.chatProductDrafts
                 )
             }
             openConversation(targetConvId)
-            setScreen(Screen.MESSAGES)
         } else {
             val newConv = Conversation(
                 id = targetConvId,
-                participant = user,
+                participant = resolvedUser,
                 lastMessage = "",
                 lastTimestamp = "Just now",
                 unreadCount = 0,
@@ -3954,14 +4145,16 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             )
             _uiState.update { state ->
                 val remaining = state.conversations.filter {
-                    !(user.id > 0L && it.participant.id == user.id) &&
-                    !it.participant.name.equals(user.name, ignoreCase = true)
+                    !(resolvedUser.id > 0L && it.participant.id == resolvedUser.id) &&
+                        !it.participant.name.equals(resolvedUser.name, ignoreCase = true)
                 }
                 state.copy(
                     conversations = listOf(newConv) + remaining,
                     activeConversationId = newConv.id,
                     currentScreen = Screen.MESSAGES,
                     selectedProductForDetail = null,
+                    canNavigateBack = navBackStack.isNotEmpty(),
+                    isReturningBack = false,
                     chatDrafts = if (draftMessage != null) state.chatDrafts + (targetConvId to draftMessage) else state.chatDrafts,
                     chatProductDrafts = if (product != null) state.chatProductDrafts + (targetConvId to product) else state.chatProductDrafts
                 )
@@ -3980,31 +4173,81 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             openAuth("login")
             return
         }
+        if (_uiState.value.activeCall != null) return
+
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
+        val pendingCallId = "pending_${System.currentTimeMillis()}_${uid}_${peer.id}"
+
+        _uiState.update { state ->
+            if (state.activeCall != null) return@update state
+            state.copy(
+                activeCall = ActiveCallState(
+                    callId = pendingCallId,
+                    peerId = peer.id,
+                    peerName = peer.name,
+                    peerAvatar = peer.profileImageUrl,
+                    mode = mode,
+                    phase = "outgoing",
+                    isInitiator = true,
+                    seconds = 0
+                )
+            )
+        }
 
         launchSafe {
-            val callId = MessagesApiService.createCall(peer.id, mode, uid, token)
-                ?: "call_${System.currentTimeMillis()}_${uid}_${peer.id}"
-
-            _uiState.update { state ->
-                state.copy(
-                    activeCall = ActiveCallState(
-                        callId = callId,
-                        peerId = peer.id,
-                        peerName = peer.name,
-                        peerAvatar = peer.profileImageUrl,
-                        mode = mode,
-                        phase = "outgoing",
-                        isInitiator = true,
-                        seconds = 0
-                    )
-                )
+            var realCallId = MessagesApiService.createCall(peer.id, mode, uid, token)
+            if (realCallId.isNullOrBlank()) {
+                delay(250)
+                realCallId = MessagesApiService.createCall(peer.id, mode, uid, token)
             }
 
-            // Send initial offer signal
-            MessagesApiService.sendSignal(callId, peer.id, "offer", null, uid, token)
-            startCallPolling(callId, peer.id)
+            if (realCallId.isNullOrBlank()) {
+                if (_uiState.value.activeCall?.callId == pendingCallId) {
+                    endCallInternal(logMissed = false)
+                }
+                android.widget.Toast.makeText(
+                    context,
+                    "Could not start call. Please try again.",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+                return@launchSafe
+            }
+
+            // If user already hung up while call setup was in flight, cancel on server and exit cleanly.
+            val current = _uiState.value.activeCall
+            if (current == null || current.callId != pendingCallId) {
+                MessagesApiService.sendSignalWithRetry(
+                    callId = realCallId,
+                    toUserId = peer.id,
+                    type = "hangup",
+                    payload = null,
+                    userId = uid,
+                    token = token,
+                    maxAttempts = 2
+                )
+                return@launchSafe
+            }
+
+            _uiState.update { state ->
+                val active = state.activeCall
+                if (active != null && active.callId == pendingCallId) {
+                    state.copy(activeCall = active.copy(callId = realCallId))
+                } else {
+                    state
+                }
+            }
+
+            startCallPolling(realCallId, peer.id)
+            MessagesApiService.sendSignalWithRetry(
+                callId = realCallId,
+                toUserId = peer.id,
+                type = "offer",
+                payload = null,
+                userId = uid,
+                token = token,
+                maxAttempts = 2
+            )
         }
     }
 
@@ -4014,13 +4257,30 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
 
-        launchSafe {
-            MessagesApiService.sendSignal(call.callId, call.peerId, "accept", null, uid, token)
-            _uiState.update { state ->
-                state.copy(activeCall = state.activeCall?.copy(phase = "active"))
-            }
+        IncomingRingtonePlayer.stop()
+        IncomingCallNotificationManager.dismiss(context)
+        markCallHandled(call.callId)
+
+        val wasAlreadyActive = call.phase == "active"
+        _uiState.update { state ->
+            val cur = state.activeCall ?: return@update state
+            state.copy(activeCall = cur.copy(phase = "active"))
+        }
+        if (!wasAlreadyActive) {
             startCallTimer()
-            startCallPolling(call.callId, call.peerId)
+        }
+        startCallPolling(call.callId, call.peerId)
+
+        launchSafe {
+            MessagesApiService.sendSignalWithRetry(
+                callId = call.callId,
+                toUserId = call.peerId,
+                type = "accept",
+                payload = null,
+                userId = uid,
+                token = token,
+                maxAttempts = 3
+            )
         }
     }
 
@@ -4030,11 +4290,20 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
 
-        launchSafe {
-            MessagesApiService.sendSignal(call.callId, call.peerId, "decline", null, uid, token)
-            // Do not send missed-call message from callee; caller's initiator session logs it
-            // with senderId = caller so only the callee sees the missed-call notification.
-            endCallInternal(logMissed = false)
+        endCallInternal(logMissed = false)
+
+        if (!call.callId.startsWith("pending_")) {
+            launchSafe {
+                MessagesApiService.sendSignalWithRetry(
+                    callId = call.callId,
+                    toUserId = call.peerId,
+                    type = "decline",
+                    payload = null,
+                    userId = uid,
+                    token = token,
+                    maxAttempts = 2
+                )
+            }
         }
     }
 
@@ -4044,11 +4313,21 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         val context = getApplication<Application>().applicationContext
         val token = UserSessionManager.getAuthToken(context)
 
-        val wasOutgoingMissed = call.isInitiator && call.phase != "active"
+        val wasOutgoingMissed = call.isInitiator && call.phase != "active" && !call.callId.startsWith("pending_")
+        endCallInternal(logMissed = wasOutgoingMissed)
 
-        launchSafe {
-            MessagesApiService.sendSignal(call.callId, call.peerId, "hangup", null, uid, token)
-            endCallInternal(logMissed = wasOutgoingMissed)
+        if (!call.callId.startsWith("pending_")) {
+            launchSafe {
+                MessagesApiService.sendSignalWithRetry(
+                    callId = call.callId,
+                    toUserId = call.peerId,
+                    type = "hangup",
+                    payload = null,
+                    userId = uid,
+                    token = token,
+                    maxAttempts = 2
+                )
+            }
         }
     }
 
@@ -4058,6 +4337,13 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         callEventPollJob = null
         callTimerJob?.cancel()
         callTimerJob = null
+
+        val context = getApplication<Application>().applicationContext
+        IncomingRingtonePlayer.stop()
+        IncomingCallNotificationManager.dismiss(context)
+        if (call != null) {
+            markCallHandled(call.callId)
+        }
 
         if (call != null && logMissed && call.isInitiator) {
             val conv = _uiState.value.conversations.find { it.participant.id == call.peerId }
@@ -4070,12 +4356,13 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun startCallTimer() {
-        callTimerJob?.cancel()
+        if (callTimerJob?.isActive == true) return
         callTimerJob = viewModelScope.launch {
             while (true) {
                 delay(1000)
                 _uiState.update { state ->
                     val cur = state.activeCall ?: return@update state
+                    if (cur.phase != "active") return@update state
                     state.copy(activeCall = cur.copy(seconds = cur.seconds + 1))
                 }
             }
@@ -4083,40 +4370,116 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun startCallPolling(callId: String, peerId: Long) {
+        if (callId.isBlank() || callId.startsWith("pending_")) return
         callEventPollJob?.cancel()
         callEventPollJob = viewModelScope.launch {
             var cursor = 0L
             val uid = _uiState.value.currentUser.id
             val context = getApplication<Application>().applicationContext
             val token = UserSessionManager.getAuthToken(context)
+            val ringStartedAtMs = System.currentTimeMillis()
+
+            fun transitionToActive() {
+                val cur = _uiState.value.activeCall ?: return
+                if (cur.callId != callId) return
+                IncomingRingtonePlayer.stop()
+                IncomingCallNotificationManager.dismiss(context)
+                val transitioned = cur.phase != "active"
+                if (transitioned) {
+                    _uiState.update { state ->
+                        val active = state.activeCall ?: return@update state
+                        if (active.callId == callId && active.phase != "active") {
+                            state.copy(activeCall = active.copy(phase = "active"))
+                        } else {
+                            state
+                        }
+                    }
+                    startCallTimer()
+                }
+            }
 
             while (true) {
-                delay(900)
                 val currentCall = _uiState.value.activeCall ?: break
+                if (currentCall.callId != callId) break
+
                 try {
-                    val (events, nextCursor) = MessagesApiService.pollCallEvents(callId, cursor, uid, token)
-                    cursor = nextCursor
-                    for (ev in events) {
-                        when (ev.type) {
-                            "accept" -> {
-                                _uiState.update { state ->
-                                    state.copy(activeCall = state.activeCall?.copy(phase = "active"))
-                                }
-                                startCallTimer()
+                    val pollResult = MessagesApiService.pollCallState(callId, cursor, uid, token)
+                    cursor = pollResult.nextCursor
+
+                    val status = pollResult.callStatus
+                    when {
+                        IncomingCallCoordinator.isAcceptSignalType(status) -> {
+                            transitionToActive()
+                        }
+                        IncomingCallCoordinator.isDeclineSignalType(status) -> {
+                            endCallInternal(logMissed = currentCall.isInitiator)
+                            break
+                        }
+                        IncomingCallCoordinator.isTerminalSignalType(status) -> {
+                            endCallInternal(logMissed = false)
+                            break
+                        }
+                    }
+
+                    var terminated = false
+                    for (ev in pollResult.events) {
+                        val evType = ev.type
+                        when {
+                            IncomingCallCoordinator.isAcceptSignalType(evType) -> {
+                                transitionToActive()
                             }
-                            "decline" -> {
+                            evType.equals("ice", ignoreCase = true) ||
+                                evType.equals("connecting", ignoreCase = true) -> {
+                                val latest = _uiState.value.activeCall
+                                if (latest != null && latest.callId == callId && latest.phase == "outgoing") {
+                                    _uiState.update { state ->
+                                        val active = state.activeCall ?: return@update state
+                                        if (active.callId == callId && active.phase == "outgoing") {
+                                            state.copy(activeCall = active.copy(phase = "connecting"))
+                                        } else {
+                                            state
+                                        }
+                                    }
+                                }
+                            }
+                            IncomingCallCoordinator.isDeclineSignalType(evType) -> {
                                 endCallInternal(logMissed = currentCall.isInitiator)
+                                terminated = true
                                 break
                             }
-                            "hangup" -> {
+                            IncomingCallCoordinator.isTerminalSignalType(evType) -> {
                                 endCallInternal(logMissed = false)
+                                terminated = true
                                 break
                             }
                         }
                     }
-                } catch (e: Exception) {
-                    // ignore
+                    if (terminated) break
+                } catch (_: Exception) {
+                    // ignore transient network errors and retry on next poll tick
                 }
+
+                val latestAfterPoll = _uiState.value.activeCall ?: break
+                if (latestAfterPoll.callId != callId) break
+                if (latestAfterPoll.isInitiator &&
+                    latestAfterPoll.phase != "active" &&
+                    System.currentTimeMillis() - ringStartedAtMs >= 45_000L
+                ) {
+                    MessagesApiService.sendSignalWithRetry(
+                        callId = callId,
+                        toUserId = peerId,
+                        type = "timeout",
+                        payload = null,
+                        userId = uid,
+                        token = token,
+                        maxAttempts = 2
+                    )
+                    endCallInternal(logMissed = true)
+                    break
+                }
+
+                val nextDelayMs = if (_uiState.value.activeCall?.phase == "active") 1200L else 400L
+                delay(nextDelayMs)
             }
         }
     }
