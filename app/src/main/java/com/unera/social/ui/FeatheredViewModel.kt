@@ -30,9 +30,11 @@ import com.unera.social.data.IncomingCall
 import com.unera.social.data.PresenceStatus
 import com.unera.social.data.CallEvent
 import android.widget.Toast
+import com.unera.social.data.ChatMediaStorageManager
 import com.unera.social.data.SavedPostsManager
 import com.unera.social.data.SmartNavigationCache
 import com.unera.social.model.*
+import com.unera.social.service.VideoUploadKeepAliveService
 import com.unera.social.ui.components.PostUploadState
 import com.unera.social.ui.navigation.DestinationType
 import com.unera.social.ui.navigation.SmartNavigationController
@@ -44,13 +46,17 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class FeatheredUiState(
     val currentScreen: Screen = Screen.FEED,
@@ -234,7 +240,9 @@ data class FeatheredUiState(
     val isAppLoading: Boolean = false,
     val isLightMode: Boolean = false,
     val canNavigateBack: Boolean = false,
-    val isReturningBack: Boolean = false
+    val isReturningBack: Boolean = false,
+    val chatDrafts: Map<String, String> = emptyMap(),
+    val chatProductDrafts: Map<String, Product> = emptyMap()
 )
 
 class FeatheredViewModel(application: Application) : AndroidViewModel(application) {
@@ -242,6 +250,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
     private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         Log.e("FeatheredViewModel", "Caught unhandled coroutine exception", throwable)
     }
+
+    // Dedicated IO scope supervised independently of UI recomposition lifecycles for long video/media uploads
+    private val uploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineExceptionHandler)
 
     private fun launchSafe(block: suspend CoroutineScope.() -> Unit): Job {
         return viewModelScope.launch(coroutineExceptionHandler) {
@@ -856,6 +867,10 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setScreen(screen: Screen) {
         val prevState = _uiState.value
+        if (screen == Screen.MESSAGES && (prevState.isGuest || !prevState.isLoggedIn)) {
+            openAuth("login")
+            return
+        }
         val destType = when (screen) {
             Screen.FEED -> DestinationType.FEED
             Screen.PROFILE -> DestinationType.PROFILE
@@ -2118,7 +2133,12 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
         val appContext = context?.applicationContext ?: getApplication<Application>().applicationContext
 
-        viewModelScope.launch {
+        uploadScope.launch {
+            if (hasVideos) {
+                VideoUploadKeepAliveService.startOrUpdate(appContext, "Preparing video upload...", 15)
+            }
+            var lastNotifPct = 15
+            var lastNotifStatus = ""
             try {
                 var finalMediaUrl: String? = null
                 var finalMediaType: String? = null
@@ -2242,10 +2262,17 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                             context = appContext,
                             uri = uri
                         ) { statusMsg, progressPct ->
+                            val mappedPct = 40f + (progressPct * 0.45f) // 40% to 85%
+                            val overallInt = mappedPct.toInt().coerceIn(0, 99)
+                            if (kotlin.math.abs(overallInt - lastNotifPct) >= 5 || statusMsg != lastNotifStatus) {
+                                lastNotifPct = overallInt
+                                lastNotifStatus = statusMsg
+                                VideoUploadKeepAliveService.startOrUpdate(appContext, statusMsg, overallInt)
+                            }
                             _uiState.update { state ->
                                 state.copy(
                                     postUploadState = state.postUploadState?.copy(
-                                        progress = 40f + (progressPct * 0.45f), // 40% to 85%
+                                        progress = mappedPct,
                                         secondaryStatus = statusMsg
                                     )
                                 )
@@ -2328,6 +2355,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 // ==========================================
                 // 90%: Publishing post to timeline...
                 // ==========================================
+                if (hasVideos) {
+                    VideoUploadKeepAliveService.startOrUpdate(appContext, "Publishing post to your timeline...", 90)
+                }
                 _uiState.update { state ->
                     state.copy(
                         postUploadState = state.postUploadState?.copy(
@@ -2424,6 +2454,12 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 delay(4000)
                 _uiState.update { it.copy(postUploadState = null) }
+            } finally {
+                if (hasVideos) {
+                    withContext(NonCancellable) {
+                        VideoUploadKeepAliveService.stop(appContext)
+                    }
+                }
             }
         }
     }
@@ -3255,14 +3291,24 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun sanitizeConversationPreview(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
-        return if (
+        if (
             trimmed.equals("Started a conversation", ignoreCase = true) ||
             trimmed.equals("Started conversation", ignoreCase = true) ||
             trimmed.equals("null", ignoreCase = true)
-        ) "" else trimmed
+        ) return ""
+        return if (com.unera.social.ui.components.ChatMessageUtils.isCallPreviewText(trimmed)) {
+            com.unera.social.ui.components.ChatMessageUtils.sanitizeCallMessageText(trimmed)
+        } else {
+            trimmed
+        }
     }
 
     private fun formatMessagePreview(msg: ChatMessage): String {
+        if (msg.isCallMessage && msg.isMissedCall && msg.isMine) return ""
+        if (msg.isCallMessage) {
+            return com.unera.social.ui.components.ChatMessageUtils.sanitizeCallMessageText(msg.text)
+                .ifBlank { if (msg.isMissedCall) "Missed ${msg.callType} call" else "${msg.callType.replaceFirstChar { it.uppercase() }} call" }
+        }
         if (msg.text.isNotBlank()) return msg.text.trim()
         if (msg.attachments.isNotEmpty()) {
             val att = msg.attachments.first()
@@ -3274,6 +3320,13 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
         return ""
+    }
+
+    private fun latestVisiblePreview(messages: List<ChatMessage>): String {
+        return messages
+            .lastOrNull { com.unera.social.ui.components.ChatMessageUtils.shouldDisplayChatMessage(it) }
+            ?.let { formatMessagePreview(it) }
+            .orEmpty()
     }
 
     fun refreshConversations(silent: Boolean = false) {
@@ -3301,8 +3354,14 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                         emptyList()
                     }
                     var preview = sanitizeConversationPreview(newConv.lastMessage)
+                    val lastCached = cachedMsgs.lastOrNull()
+                    if (lastCached != null && !com.unera.social.ui.components.ChatMessageUtils.shouldDisplayChatMessage(lastCached) &&
+                        com.unera.social.ui.components.ChatMessageUtils.isMissedCallPreviewText(preview)
+                    ) {
+                        preview = ""
+                    }
                     if (preview.isBlank()) {
-                        preview = cachedMsgs.lastOrNull()?.let { formatMessagePreview(it) }.orEmpty()
+                        preview = latestVisiblePreview(cachedMsgs)
                     }
                     newConv.copy(
                         lastMessage = preview,
@@ -3392,6 +3451,10 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openConversation(convId: String) {
+        if (_uiState.value.isGuest || !_uiState.value.isLoggedIn) {
+            openAuth("login")
+            return
+        }
         val context = getApplication<Application>().applicationContext
         val uid = _uiState.value.currentUser.id
         val token = UserSessionManager.getAuthToken(context)
@@ -3505,11 +3568,17 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                                         if (c.id == convId) {
                                             val merged = mergeMessages(c.messages, history)
                                             MessagesCache.setCachedMessages(context, uid, otherId, merged)
-                                            val latestPreview = merged.lastOrNull()?.let { formatMessagePreview(it) }.orEmpty()
+                                            val latestPreview = latestVisiblePreview(merged)
+                                            val fallbackPrev = sanitizeConversationPreview(c.lastMessage).let { prev ->
+                                                val lastRaw = merged.lastOrNull()
+                                                if (lastRaw != null && !com.unera.social.ui.components.ChatMessageUtils.shouldDisplayChatMessage(lastRaw) &&
+                                                    com.unera.social.ui.components.ChatMessageUtils.isMissedCallPreviewText(prev)
+                                                ) "" else prev
+                                            }
                                             c.copy(
                                                 messages = merged,
                                                 rawConversationId = cid,
-                                                lastMessage = latestPreview.ifBlank { sanitizeConversationPreview(c.lastMessage) }
+                                                lastMessage = latestPreview.ifBlank { fallbackPrev }
                                             )
                                         } else c
                                     }
@@ -3588,10 +3657,17 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { state ->
             val updated = state.conversations.map { c ->
                 if (c.id == convId) {
-                    val preview = if (trimmed.isNotBlank()) trimmed else if (attachments.isNotEmpty()) "📎 ${attachments[0].filename}" else ""
+                    val hideCallerMissedPreview = optimisticMsg.isCallMessage && optimisticMsg.isMissedCall
+                    val preview = if (hideCallerMissedPreview) {
+                        latestVisiblePreview(c.messages).ifBlank { sanitizeConversationPreview(c.lastMessage) }
+                    } else if (trimmed.isNotBlank()) {
+                        trimmed
+                    } else if (attachments.isNotEmpty()) {
+                        "📎 ${attachments[0].filename}"
+                    } else ""
                     c.copy(
                         lastMessage = preview,
-                        lastTimestamp = "Just now",
+                        lastTimestamp = if (hideCallerMissedPreview) c.lastTimestamp else "Just now",
                         messages = c.messages + optimisticMsg
                     )
                 } else c
@@ -3610,10 +3686,28 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             )
 
             if (serverMsg != null) {
+                val mergedAttachments = if (serverMsg.attachments.isNotEmpty() && attachments.isNotEmpty()) {
+                    serverMsg.attachments.mapIndexed { idx, sAtt ->
+                        val localMatch = attachments.getOrNull(idx)?.localPath
+                            ?: attachments.firstOrNull { it.url == sAtt.url }?.localPath
+                        if (!localMatch.isNullOrBlank() && sAtt.localPath.isNullOrBlank()) {
+                            sAtt.copy(localPath = localMatch)
+                        } else {
+                            sAtt
+                        }
+                    }
+                } else {
+                    serverMsg.attachments
+                }
+                val finalServerMsg = if (mergedAttachments != serverMsg.attachments) {
+                    serverMsg.copy(attachments = mergedAttachments)
+                } else {
+                    serverMsg
+                }
                 _uiState.update { state ->
                     val updated = state.conversations.map { c ->
                         if (c.id == convId) {
-                            val replaced = c.messages.map { if (it.id == tempId) serverMsg else it }
+                            val replaced = c.messages.map { if (it.id == tempId) finalServerMsg else it }
                             MessagesCache.setCachedMessages(context, uid, recipientId, replaced)
                             c.copy(messages = replaced)
                         } else c
@@ -3638,10 +3732,39 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        launchSafe {
-            val att = MessagesApiService.uploadAttachment(context, uri, "chat", token)
-            if (att != null) {
-                sendMessage(convId, text, attachments = listOf(att))
+        uploadScope.launch {
+            val contentResolver = context.contentResolver
+            val mimeType = contentResolver.getType(uri) ?: "application/octet-stream"
+            val rawName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
+            val filename = "upload_${System.currentTimeMillis()}_$rawName"
+            val localFile = ChatMediaStorageManager.saveUriToLocal(context, uri, filename, mimeType)
+            val isLargeOrVideo = mimeType.startsWith("video/") || (localFile?.length() ?: 0L) > 5L * 1024L * 1024L
+            if (isLargeOrVideo) {
+                VideoUploadKeepAliveService.startOrUpdate(context, "Sending chat media...", 25)
+            }
+            try {
+                val att = if (localFile != null) {
+                    MessagesApiService.uploadAttachmentFromFile(localFile, filename, mimeType, "chat", token)
+                } else {
+                    MessagesApiService.uploadAttachment(context, uri, "chat", token)
+                }
+                if (att != null) {
+                    if (localFile != null) {
+                        ChatMediaStorageManager.registerLocalFile(context, att.url, localFile)
+                    }
+                    val finalAtt = if (localFile != null) att.copy(localPath = localFile.absolutePath) else att
+                    sendMessage(convId, text, attachments = listOf(finalAtt))
+                } else {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "Failed to send attachment. Please check your connection.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally {
+                if (isLargeOrVideo) {
+                    withContext(NonCancellable) {
+                        VideoUploadKeepAliveService.stop(context)
+                    }
+                }
             }
         }
     }
@@ -3655,22 +3778,64 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        launchSafe {
+        uploadScope.launch {
             // Detect format: OGG (OggS magic header 0x4F, 0x67, 0x67, 0x53) or M4A/AAC
             val isOgg = fileBytes.size >= 4 && fileBytes[0] == 0x4F.toByte() && fileBytes[1] == 0x67.toByte()
             val mimeType = if (isOgg) "audio/ogg" else "audio/mp4"
             val extension = if (isOgg) ".ogg" else ".m4a"
+            val filename = "voice-${System.currentTimeMillis()}$extension"
 
-            val att = MessagesApiService.uploadBytes(
-                bytes = fileBytes,
-                filename = "voice-${System.currentTimeMillis()}$extension",
-                mimeType = mimeType,
-                folder = "chat",
-                token = token,
-                durationSeconds = durationSec
-            )
+            val localFile = ChatMediaStorageManager.saveBytesToLocal(context, fileBytes, filename, mimeType)
+            val att = if (localFile != null) {
+                MessagesApiService.uploadAttachmentFromFile(
+                    file = localFile,
+                    filename = filename,
+                    mimeType = mimeType,
+                    folder = "chat",
+                    token = token,
+                    durationSeconds = durationSec
+                )
+            } else {
+                MessagesApiService.uploadBytes(
+                    bytes = fileBytes,
+                    filename = filename,
+                    mimeType = mimeType,
+                    folder = "chat",
+                    token = token,
+                    durationSeconds = durationSec
+                )
+            }
             if (att != null) {
-                sendMessage(convId, "", attachments = listOf(att))
+                if (localFile != null) {
+                    ChatMediaStorageManager.registerLocalFile(context, att.url, localFile)
+                }
+                val finalAtt = if (localFile != null) att.copy(localPath = localFile.absolutePath) else att
+                sendMessage(convId, "", attachments = listOf(finalAtt))
+            } else {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Failed to send voice note.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun downloadChatAttachment(attachment: ChatAttachment) {
+        val context = getApplication<Application>().applicationContext
+        uploadScope.launch {
+            val res = ChatMediaStorageManager.downloadAttachment(
+                context = context,
+                remoteUrl = attachment.url,
+                filenameHint = attachment.filename,
+                mimeType = attachment.mimeType,
+                expectedSizeBytes = attachment.sizeBytes
+            )
+            if (res.isFailure) {
+                val err = res.exceptionOrNull()
+                if (err !is CancellationException && err !is IllegalStateException) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "Download failed. Tap to retry.", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }
     }
@@ -3687,7 +3852,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             val updated = state.conversations.map { c ->
                 if (c.id == convId) {
                     val msgs = c.messages.map { if (it.id == messageId) it.copy(text = trimmed, isEdited = true) else it }
-                    val latestPreview = msgs.lastOrNull()?.let { formatMessagePreview(it) }.orEmpty()
+                    val latestPreview = latestVisiblePreview(msgs)
                     c.copy(messages = msgs, lastMessage = latestPreview.ifBlank { sanitizeConversationPreview(c.lastMessage) })
                 } else c
             }
@@ -3712,7 +3877,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             val updated = state.conversations.map { c ->
                 if (c.id == convId) {
                     val filtered = c.messages.filterNot { it.id == messageId }
-                    val latestPreview = filtered.lastOrNull()?.let { formatMessagePreview(it) } ?: ""
+                    val latestPreview = latestVisiblePreview(filtered)
                     c.copy(messages = filtered, lastMessage = latestPreview)
                 } else c
             }
@@ -3727,7 +3892,33 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun startConversationWithUser(user: User, product: Product? = null) {
+    fun updateChatDraft(convId: String, text: String) {
+        _uiState.update { state ->
+            val updated = if (text.isEmpty()) {
+                state.chatDrafts - convId
+            } else {
+                state.chatDrafts + (convId to text)
+            }
+            state.copy(chatDrafts = updated)
+        }
+    }
+
+    fun clearChatDraft(convId: String) {
+        _uiState.update { state ->
+            state.copy(
+                chatDrafts = state.chatDrafts - convId,
+                chatProductDrafts = state.chatProductDrafts - convId
+            )
+        }
+    }
+
+    fun clearChatProductDraft(convId: String) {
+        _uiState.update { state ->
+            state.copy(chatProductDrafts = state.chatProductDrafts - convId)
+        }
+    }
+
+    fun startConversationWithUser(user: User, product: Product? = null, initialDraft: String? = null) {
         if (_uiState.value.isGuest || !_uiState.value.isLoggedIn) {
             openAuth("login")
             return
@@ -3736,22 +3927,26 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             (user.id > 0L && it.participant.id == user.id) ||
             it.participant.name.equals(user.name, ignoreCase = true)
         }
-        val introMessage = if (product != null) {
-            "${product.title}: Hello, I am interested in this product. Is it still available? [product:${product.id}]"
-        } else null
+        val draftMessage = initialDraft?.takeIf { it.isNotBlank() }
+            ?: product?.let { "Hello, I am interested in \"${it.title}\". Is it still available?" }
+
+        val targetConvId = existing?.id ?: "conv_${user.id}"
 
         if (existing != null) {
-            if (introMessage != null) {
-                sendMessage(existing.id, introMessage)
+            _uiState.update { state ->
+                state.copy(
+                    selectedProductForDetail = null,
+                    chatDrafts = if (draftMessage != null) state.chatDrafts + (targetConvId to draftMessage) else state.chatDrafts,
+                    chatProductDrafts = if (product != null) state.chatProductDrafts + (targetConvId to product) else state.chatProductDrafts
+                )
             }
-            openConversation(existing.id)
+            openConversation(targetConvId)
             setScreen(Screen.MESSAGES)
         } else {
-            val convId = "conv_${user.id}"
             val newConv = Conversation(
-                id = convId,
+                id = targetConvId,
                 participant = user,
-                lastMessage = introMessage ?: "",
+                lastMessage = "",
                 lastTimestamp = "Just now",
                 unreadCount = 0,
                 messages = emptyList(),
@@ -3766,24 +3961,12 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                     conversations = listOf(newConv) + remaining,
                     activeConversationId = newConv.id,
                     currentScreen = Screen.MESSAGES,
-                    selectedProductForDetail = null
+                    selectedProductForDetail = null,
+                    chatDrafts = if (draftMessage != null) state.chatDrafts + (targetConvId to draftMessage) else state.chatDrafts,
+                    chatProductDrafts = if (product != null) state.chatProductDrafts + (targetConvId to product) else state.chatProductDrafts
                 )
             }
-            openConversation(convId)
-            if (introMessage != null) {
-                sendMessage(convId, introMessage)
-            }
-        }
-
-        if (product != null) {
-            viewModelScope.launch {
-                MarketplaceApiService.sendProductInquiry(
-                    recipientId = user.id,
-                    productId = product.id,
-                    productTitle = product.title,
-                    userId = _uiState.value.currentUser.id
-                )
-            }
+            openConversation(targetConvId)
         }
     }
 
@@ -3849,7 +4032,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
         launchSafe {
             MessagesApiService.sendSignal(call.callId, call.peerId, "decline", null, uid, token)
-            endCallInternal(logMissed = true)
+            // Do not send missed-call message from callee; caller's initiator session logs it
+            // with senderId = caller so only the callee sees the missed-call notification.
+            endCallInternal(logMissed = false)
         }
     }
 
@@ -3874,10 +4059,10 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
         callTimerJob?.cancel()
         callTimerJob = null
 
-        if (call != null && logMissed) {
+        if (call != null && logMissed && call.isInitiator) {
             val conv = _uiState.value.conversations.find { it.participant.id == call.peerId }
             val convId = conv?.id ?: "conv_${call.peerId}"
-            val text = if (call.mode == "video") "🎥 Missed video call" else "📞 Missed voice call"
+            val text = if (call.mode == "video") "Missed video call" else "Missed voice call"
             sendMessage(convId, text)
         }
 
@@ -3907,7 +4092,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
 
             while (true) {
                 delay(900)
-                if (_uiState.value.activeCall == null) break
+                val currentCall = _uiState.value.activeCall ?: break
                 try {
                     val (events, nextCursor) = MessagesApiService.pollCallEvents(callId, cursor, uid, token)
                     cursor = nextCursor
@@ -3920,7 +4105,7 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                                 startCallTimer()
                             }
                             "decline" -> {
-                                endCallInternal(logMissed = true)
+                                endCallInternal(logMissed = currentCall.isInitiator)
                                 break
                             }
                             "hangup" -> {
@@ -5811,10 +5996,12 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             onComplete?.invoke(false, "Authentication required")
             return
         }
-        viewModelScope.launch {
+        val appContext = context.applicationContext
+        uploadScope.launch {
+            VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading song audio...", 15)
             try {
                 _uiState.update { it.copy(songUploadProgress = 15, songUploadStatus = "Uploading audio...") }
-                val audioUrl = MediaUploadHelper.uploadAudioFile(context, audioUri)
+                val audioUrl = MediaUploadHelper.uploadAudioFile(appContext, audioUri)
                 if (audioUrl.isNullOrBlank()) {
                     _uiState.update { it.copy(songUploadProgress = null, songUploadStatus = null) }
                     onComplete?.invoke(false, "Audio upload failed")
@@ -5857,6 +6044,10 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (e: Exception) {
                 _uiState.update { it.copy(songUploadProgress = null, songUploadStatus = null) }
                 onComplete?.invoke(false, e.localizedMessage ?: "Upload error")
+            } finally {
+                withContext(NonCancellable) {
+                    VideoUploadKeepAliveService.stop(appContext)
+                }
             }
         }
     }
@@ -5879,10 +6070,12 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             onComplete?.invoke(false, "At least one track is required")
             return
         }
-        viewModelScope.launch {
+        val appContext = context.applicationContext
+        uploadScope.launch {
+            VideoUploadKeepAliveService.startOrUpdate(appContext, "Uploading album...", 10)
             try {
                 _uiState.update { it.copy(songUploadProgress = 10, songUploadStatus = "Compressing album cover...") }
-                val albumCoverUrl = SongsApiService.uploadCompressedCover(context, sharedCoverUri)
+                val albumCoverUrl = SongsApiService.uploadCompressedCover(appContext, sharedCoverUri)
                     ?: SongsApiService.DEFAULT_MUSIC_COVER
 
                 val token = UserSessionManager.getAuthToken(context)
@@ -5930,6 +6123,10 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (e: Exception) {
                 _uiState.update { it.copy(songUploadProgress = null, songUploadStatus = null) }
                 onComplete?.invoke(false, e.localizedMessage ?: "Album upload failed")
+            } finally {
+                withContext(NonCancellable) {
+                    VideoUploadKeepAliveService.stop(appContext)
+                }
             }
         }
     }
@@ -7034,7 +7231,9 @@ class FeatheredViewModel(application: Application) : AndroidViewModel(applicatio
                 userProfilePosts = emptyMap(),
                 selectedUserProfile = null,
                 canNavigateBack = false,
-                isReturningBack = false
+                isReturningBack = false,
+                chatDrafts = emptyMap(),
+                chatProductDrafts = emptyMap()
             )
         }
         loadSavedPostsForUser(0L)

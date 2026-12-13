@@ -257,7 +257,9 @@ fun FeatheredApp(
                         marketplaceBadgeCount = uiState.products.size.coerceAtMost(99),
                         loadingState = navLoadingState,
                         onTabSelected = { selectedScreen ->
-                            if (uiState.currentScreen == selectedScreen) {
+                            if (selectedScreen == Screen.MESSAGES && (uiState.isGuest || !uiState.isLoggedIn)) {
+                                viewModel.openAuth("login")
+                            } else if (uiState.currentScreen == selectedScreen) {
                                 // Tapped active tab, scroll to top (like Facebook / Instagram native behavior)
                                 coroutineScope.launch {
                                     scrollRestorationController.scrollToTop(selectedScreen.name)
@@ -484,6 +486,11 @@ fun FeatheredApp(
                         isConversationsLoading = uiState.isConversationsLoading,
                         recipientOnline = uiState.recipientOnline,
                         recipientLastSeen = uiState.recipientLastSeen,
+                        chatDrafts = uiState.chatDrafts,
+                        chatProductDrafts = uiState.chatProductDrafts,
+                        onUpdateDraft = { convId, text -> viewModel.updateChatDraft(convId, text) },
+                        onClearDraft = { convId -> viewModel.clearChatDraft(convId) },
+                        onClearProductDraft = { convId -> viewModel.clearChatProductDraft(convId) },
                         onOpenConversation = { viewModel.openConversation(it) },
                         onCloseConversation = { viewModel.closeConversation() },
                         onSendMessage = { convId, text, replyToId, atts ->
@@ -504,6 +511,7 @@ fun FeatheredApp(
                             val product = uiState.products.find { it.id == pid }
                             if (product != null) viewModel.setSelectedProductForDetail(product)
                         },
+                        onDownloadAttachment = { att -> viewModel.downloadChatAttachment(att) },
                         modifier = screenModifier
                     )
                 }
@@ -609,7 +617,10 @@ fun FeatheredApp(
                         onMessage = { userId ->
                             val targetUser = uiState.users.find { it.id == userId }
                             if (targetUser != null) {
-                                viewModel.startConversationWithUser(targetUser)
+                                viewModel.startConversationWithUser(
+                                    user = targetUser,
+                                    initialDraft = "Happy Birthday ${targetUser.name}! Wishing you a wonderful day!"
+                                )
                             }
                         },
                         onProfileClick = { userId ->
@@ -626,8 +637,9 @@ fun FeatheredApp(
                     SavedPostsPage(
                         currentUser = uiState.currentUser,
                         users = uiState.users,
-                        posts = uiState.posts,
+                        posts = (uiState.posts + uiState.savedPosts).distinctBy { it.id },
                         reels = uiState.reels,
+                        savedTimestamps = uiState.savedPostTimestamps,
                         onProfileClick = { userId ->
                             val targetUser = uiState.users.find { it.id == userId }
                             if (targetUser != null) {
@@ -836,6 +848,11 @@ fun FeatheredApp(
                         },
                         uploadState = uiState.postUploadState,
                         onDismissUpload = { viewModel.dismissPostUpload() },
+                        savedPostIds = uiState.savedPostIds,
+                        onSavePost = { gPost, grp ->
+                            if (uiState.isGuest) viewModel.openAuth("login")
+                            else viewModel.toggleSaveGroupPost(gPost, grp)
+                        },
                         modifier = screenModifier
                     )
                 }

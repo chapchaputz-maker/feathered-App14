@@ -75,6 +75,7 @@ fun SavedPostsPage(
     users: List<User> = emptyList(),
     posts: List<Post> = emptyList(),
     reels: List<Reel> = emptyList(),
+    savedTimestamps: Map<Long, Long> = emptyMap(),
     onBack: (() -> Unit)? = null,
     onProfileClick: ((Long) -> Unit)? = null,
     onVideoClick: ((Reel) -> Unit)? = null,
@@ -126,8 +127,20 @@ fun SavedPostsPage(
         profileImageUrl = ""
     )
 
+    // Clear any stale localRemovedIds if an item is explicitly re-saved
+    LaunchedEffect(posts, reels) {
+        if (localRemovedIds.isNotEmpty()) {
+            val reSavedIds = posts.filter { it.isSaved }.map { it.id }.toSet() +
+                reels.filter { it.isSaved }.map { it.id }.toSet()
+            val cleaned = localRemovedIds - reSavedIds
+            if (cleaned.size != localRemovedIds.size) {
+                localRemovedIds = cleaned
+            }
+        }
+    }
+
     // Combine saved posts and saved reels (deduplicating reel IDs already present as saved posts)
-    val allSavedItems = remember(posts, reels, localRemovedIds) {
+    val allSavedItems = remember(posts, reels, savedTimestamps, localRemovedIds) {
         val savedPostItems = posts
             .filter { it.isSaved && it.id !in localRemovedIds }
             .map { post ->
@@ -137,6 +150,7 @@ fun SavedPostsPage(
                 SavedPostItem(
                     id = post.id,
                     type = if (isVid) "video" else "normal",
+                    savedAt = savedTimestamps[post.id] ?: 0L,
                     post = post
                 )
             }
@@ -148,6 +162,7 @@ fun SavedPostsPage(
                 SavedPostItem(
                     id = reel.id,
                     type = "video",
+                    savedAt = savedTimestamps[reel.id] ?: 0L,
                     reel = reel
                 )
             }

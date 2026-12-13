@@ -159,10 +159,25 @@ object MessagesApiService {
                         c.optString("latest_message", ""),
                         c.optString("text_content", "")
                     ).firstOrNull { it.isNotBlank() && !it.equals("null", ignoreCase = true) } ?: ""
+                    val lastSenderId = c.optLong("last_sender_id", c.optLong("sender_id", 0L))
+                    val cleanedPreview = if (
+                        rawLastText.contains("missed voice call", ignoreCase = true) ||
+                        rawLastText.contains("missed video call", ignoreCase = true) ||
+                        rawLastText.equals("Voice call", ignoreCase = true) ||
+                        rawLastText.equals("Video call", ignoreCase = true) ||
+                        rawLastText.equals("📞 Voice call", ignoreCase = true) ||
+                        rawLastText.equals("🎥 Video call", ignoreCase = true)
+                    ) {
+                        rawLastText.replace(Regex("[📞🎥📹📵❌]+\\s*"), "").trim()
+                    } else rawLastText
+                    val isOutgoingMissed = lastSenderId == userId &&
+                        cleanedPreview.contains("missed", ignoreCase = true) &&
+                        cleanedPreview.contains("call", ignoreCase = true)
                     val lastText = if (
-                        rawLastText.equals("Started a conversation", ignoreCase = true) ||
-                        rawLastText.equals("Started conversation", ignoreCase = true)
-                    ) "" else rawLastText
+                        cleanedPreview.equals("Started a conversation", ignoreCase = true) ||
+                        cleanedPreview.equals("Started conversation", ignoreCase = true) ||
+                        isOutgoingMissed
+                    ) "" else cleanedPreview
                     val lastTime = c.optString("last_message_at", "Just now")
                     val unreadCount = c.optInt("unread_count", 0)
                     val isOnline = c.optInt("is_online", 0) == 1 || c.optBoolean("is_online", false)
@@ -467,6 +482,118 @@ object MessagesApiService {
 
     /**
      * POST /api/upload
+     * Streams a local File via multipart/form-data without loading large videos/audio into RAM.
+     */
+    suspend fun uploadAttachmentFromFile(
+        file: java.io.File,
+        filename: String,
+        mimeType: String,
+        folder: String = "chat",
+        token: String? = null,
+        durationSeconds: Int? = null
+    ): ChatAttachment? = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() <= 0L) return@withContext null
+        val boundary = "===Boundary_${UUID.randomUUID().toString().replace("-", "")}==="
+        val lineEnd = "\r\n"
+        val twoHyphens = "--"
+
+        val headerBuilder = StringBuilder().apply {
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"filename\"$lineEnd$lineEnd")
+            append(filename).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"type\"$lineEnd$lineEnd")
+            append(mimeType).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"folder\"$lineEnd$lineEnd")
+            append(folder).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"timestamp\"$lineEnd$lineEnd")
+            append(System.currentTimeMillis().toString()).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"$lineEnd")
+            append("Content-Type: $mimeType$lineEnd$lineEnd")
+        }
+        val headerBytes = headerBuilder.toString().toByteArray(Charsets.UTF_8)
+        val tailBytes = "$lineEnd$twoHyphens$boundary$twoHyphens$lineEnd".toByteArray(Charsets.UTF_8)
+        val fileLength = file.length()
+        val totalLength = headerBytes.size.toLong() + fileLength + tailBytes.size.toLong()
+
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL("$BASE_URL/api/upload")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 120_000
+                readTimeout = 1_800_000
+                doOutput = true
+                doInput = true
+                useCaches = false
+                setFixedLengthStreamingMode(totalLength)
+                setRequestProperty("Connection", "Keep-Alive")
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                if (!token.isNullOrBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+
+            java.io.BufferedOutputStream(conn.outputStream, 65536).use { out ->
+                out.write(headerBytes)
+                java.io.FileInputStream(file).use { fis ->
+                    val buffer = ByteArray(65536)
+                    var read: Int
+                    while (fis.read(buffer).also { read = it } != -1) {
+                        out.write(buffer, 0, read)
+                    }
+                }
+                out.write(tailBytes)
+                out.flush()
+            }
+
+            val code = conn.responseCode
+            val stream: InputStream? = if (code in 200..299) conn.inputStream else conn.errorStream ?: conn.inputStream
+            val responseText = stream?.let {
+                BufferedReader(InputStreamReader(it)).use { r -> r.readText() }
+            } ?: ""
+
+            if (code in 200..299) {
+                val root = JSONObject(responseText)
+                val fileUrl = root.optString("url", "")
+                if (fileUrl.isNotBlank()) {
+                    val fileType = when {
+                        mimeType.startsWith("image/") -> "image"
+                        mimeType.startsWith("video/") -> "video"
+                        mimeType.startsWith("audio/") -> "audio"
+                        filename.endsWith(".gif", ignoreCase = true) -> "gif"
+                        else -> root.optString("file_type", "document")
+                    }
+                    return@withContext ChatAttachment(
+                        url = fileUrl,
+                        fileType = fileType,
+                        mimeType = root.optString("mime_type", mimeType),
+                        filename = root.optString("filename", filename),
+                        sizeBytes = root.optLong("size_bytes", fileLength).takeIf { it > 0L } ?: fileLength,
+                        durationSeconds = durationSeconds,
+                        localPath = file.absolutePath
+                    )
+                }
+            }
+            null
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * POST /api/upload
      * Uploads media or voice note via multipart/form-data.
      */
     suspend fun uploadAttachment(
@@ -479,8 +606,15 @@ object MessagesApiService {
             val contentResolver = context.contentResolver
             val mimeType = contentResolver.getType(uri) ?: "application/octet-stream"
             val filename = "upload_${System.currentTimeMillis()}_" + (uri.lastPathSegment?.substringAfterLast('/') ?: "file")
+            val tempFile = ChatMediaStorageManager.saveUriToLocal(context, uri, filename, mimeType)
+            if (tempFile != null) {
+                val uploaded = uploadAttachmentFromFile(tempFile, filename, mimeType, folder, token)
+                if (uploaded != null) {
+                    ChatMediaStorageManager.registerLocalFile(context, uploaded.url, tempFile)
+                }
+                return@withContext uploaded
+            }
             val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext null
-
             uploadBytes(bytes, filename, mimeType, folder, token)
         } catch (e: Exception) {
             e.printStackTrace()
@@ -503,15 +637,42 @@ object MessagesApiService {
         val lineEnd = "\r\n"
         val twoHyphens = "--"
 
+        val headerBuilder = StringBuilder().apply {
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"filename\"$lineEnd$lineEnd")
+            append(filename).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"type\"$lineEnd$lineEnd")
+            append(mimeType).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"folder\"$lineEnd$lineEnd")
+            append(folder).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"timestamp\"$lineEnd$lineEnd")
+            append(System.currentTimeMillis().toString()).append(lineEnd)
+
+            append("$twoHyphens$boundary$lineEnd")
+            append("Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"$lineEnd")
+            append("Content-Type: $mimeType$lineEnd$lineEnd")
+        }
+        val headerBytes = headerBuilder.toString().toByteArray(Charsets.UTF_8)
+        val tailBytes = "$lineEnd$twoHyphens$boundary$twoHyphens$lineEnd".toByteArray(Charsets.UTF_8)
+        val totalLength = headerBytes.size.toLong() + bytes.size.toLong() + tailBytes.size.toLong()
+
+        var conn: HttpURLConnection? = null
         try {
             val url = URL("$BASE_URL/api/upload")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 30000
-                readTimeout = 30000
+                connectTimeout = 60_000
+                readTimeout = 600_000
                 doOutput = true
                 doInput = true
                 useCaches = false
+                setFixedLengthStreamingMode(totalLength)
                 setRequestProperty("Connection", "Keep-Alive")
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
@@ -520,41 +681,11 @@ object MessagesApiService {
                 }
             }
 
-            DataOutputStream(conn.outputStream).use { dos ->
-                // Param: filename
-                dos.writeBytes("$twoHyphens$boundary$lineEnd")
-                dos.writeBytes("Content-Disposition: form-data; name=\"filename\"$lineEnd$lineEnd")
-                dos.writeBytes(filename)
-                dos.writeBytes(lineEnd)
-
-                // Param: type
-                dos.writeBytes("$twoHyphens$boundary$lineEnd")
-                dos.writeBytes("Content-Disposition: form-data; name=\"type\"$lineEnd$lineEnd")
-                dos.writeBytes(mimeType)
-                dos.writeBytes(lineEnd)
-
-                // Param: folder
-                dos.writeBytes("$twoHyphens$boundary$lineEnd")
-                dos.writeBytes("Content-Disposition: form-data; name=\"folder\"$lineEnd$lineEnd")
-                dos.writeBytes(folder)
-                dos.writeBytes(lineEnd)
-
-                // Param: timestamp
-                dos.writeBytes("$twoHyphens$boundary$lineEnd")
-                dos.writeBytes("Content-Disposition: form-data; name=\"timestamp\"$lineEnd$lineEnd")
-                dos.writeBytes(System.currentTimeMillis().toString())
-                dos.writeBytes(lineEnd)
-
-                // File part
-                dos.writeBytes("$twoHyphens$boundary$lineEnd")
-                dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"$lineEnd")
-                dos.writeBytes("Content-Type: $mimeType$lineEnd$lineEnd")
-                dos.write(bytes)
-                dos.writeBytes(lineEnd)
-
-                // End of multipart
-                dos.writeBytes("$twoHyphens$boundary$twoHyphens$lineEnd")
-                dos.flush()
+            java.io.BufferedOutputStream(conn.outputStream, 65536).use { out ->
+                out.write(headerBytes)
+                out.write(bytes)
+                out.write(tailBytes)
+                out.flush()
             }
 
             val code = conn.responseCode
@@ -562,7 +693,6 @@ object MessagesApiService {
             val responseText = stream?.let {
                 BufferedReader(InputStreamReader(it)).use { r -> r.readText() }
             } ?: ""
-            conn.disconnect()
 
             if (code in 200..299) {
                 val root = JSONObject(responseText)
@@ -589,6 +719,8 @@ object MessagesApiService {
         } catch (e: Exception) {
             e.printStackTrace()
             null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 

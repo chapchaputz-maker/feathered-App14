@@ -152,6 +152,7 @@ fun InstagramVideoCard(
     onOpenReactions: ((Post) -> Unit)? = null,
     onCommentAdded: (() -> Unit)? = null,
     onPush: ((Post) -> Unit)? = null,
+    onSavePost: ((Long) -> Unit)? = null,
     isGuest: Boolean = false,
     onRequestAuth: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -1129,11 +1130,15 @@ fun InstagramVideoCard(
                             return@SavePostButton
                         }
                         isSaved = !isSaved
-                        Toast.makeText(
-                            context,
-                            if (isSaved) "Video saved to bookmarks" else "Video removed from bookmarks",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        if (onSavePost != null) {
+                            onSavePost(activePostId)
+                        } else {
+                            Toast.makeText(
+                                context,
+                                if (isSaved) "Saved to Saved Posts" else "Removed from Saved Posts",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     },
                     isVideo = true,
                     size = 22.dp,
@@ -1405,6 +1410,7 @@ fun InstagramVideoCard(
         onProfileClick = { onUserClick() },
         onOpenComments = { onComment() },
         onReact = { _, _ -> onLike() },
+        onSavePost = { onSave() },
         modifier = modifier
     )
 }

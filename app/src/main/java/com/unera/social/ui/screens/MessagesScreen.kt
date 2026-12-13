@@ -38,7 +38,9 @@ import com.unera.social.data.ChatTimestampFormatter
 import com.unera.social.model.ChatAttachment
 import com.unera.social.model.ChatMessage
 import com.unera.social.model.Conversation
+import com.unera.social.model.Product
 import com.unera.social.model.User
+import com.unera.social.ui.components.ChatMessageUtils
 import com.unera.social.ui.components.ChatWindow
 import com.unera.social.ui.components.FeatheredAvatar
 import com.unera.social.ui.components.VerifiedBadge
@@ -66,6 +68,11 @@ fun MessagesScreen(
     isConversationsLoading: Boolean = false,
     recipientOnline: Boolean = false,
     recipientLastSeen: String? = null,
+    chatDrafts: Map<String, String> = emptyMap(),
+    chatProductDrafts: Map<String, Product> = emptyMap(),
+    onUpdateDraft: ((String, String) -> Unit)? = null,
+    onClearDraft: ((String) -> Unit)? = null,
+    onClearProductDraft: ((String) -> Unit)? = null,
     onOpenConversation: (String) -> Unit,
     onCloseConversation: () -> Unit,
     onSendMessage: (String, String, Long?, List<ChatAttachment>) -> Unit,
@@ -77,6 +84,7 @@ fun MessagesScreen(
     onStartNewChat: ((User) -> Unit)? = null,
     onRefresh: (() -> Unit)? = null,
     onViewProduct: ((Long) -> Unit)? = null,
+    onDownloadAttachment: ((ChatAttachment) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var showNewChatDialog by remember { mutableStateOf(false) }
@@ -100,6 +108,11 @@ fun MessagesScreen(
                 currentUser = currentUser,
                 isRecipientOnline = recipientOnline || activeConv.participant.isOnline,
                 recipientLastSeen = recipientLastSeen,
+                draftText = chatDrafts[activeConv.id].orEmpty(),
+                draftProduct = chatProductDrafts[activeConv.id],
+                onDraftChange = { onUpdateDraft?.invoke(activeConv.id, it) },
+                onClearDraft = { onClearDraft?.invoke(activeConv.id) },
+                onClearProductDraft = { onClearProductDraft?.invoke(activeConv.id) },
                 onBack = onCloseConversation,
                 onSendMessage = { text, replyToId ->
                     onSendMessage(activeConv.id, text, replyToId, emptyList())
@@ -123,6 +136,7 @@ fun MessagesScreen(
                     onStartCall?.invoke(user, mode)
                 },
                 onViewProduct = onViewProduct,
+                onDownloadAttachment = onDownloadAttachment,
                 modifier = modifier
             )
         }
@@ -576,15 +590,27 @@ fun ConversationItem(
 
             val latestMessageText = remember(conversation.lastMessage, conversation.messages) {
                 val raw = conversation.lastMessage.trim()
+                val cleanedRaw = if (ChatMessageUtils.isCallPreviewText(raw)) {
+                    ChatMessageUtils.sanitizeCallMessageText(raw)
+                } else raw
+                val lastRawMsg = conversation.messages.lastOrNull()
+                val isHiddenCallerMissedPreview = lastRawMsg != null &&
+                    !ChatMessageUtils.shouldDisplayChatMessage(lastRawMsg) &&
+                    ChatMessageUtils.isMissedCallPreviewText(cleanedRaw)
                 val sanitized = if (
-                    raw.equals("Started a conversation", ignoreCase = true) ||
-                    raw.equals("Started conversation", ignoreCase = true)
-                ) "" else raw
+                    cleanedRaw.equals("Started a conversation", ignoreCase = true) ||
+                    cleanedRaw.equals("Started conversation", ignoreCase = true) ||
+                    isHiddenCallerMissedPreview
+                ) "" else cleanedRaw
 
                 sanitized.ifBlank {
-                    val lastMsg = conversation.messages.lastOrNull()
+                    val lastMsg = conversation.messages.lastOrNull {
+                        ChatMessageUtils.shouldDisplayChatMessage(it)
+                    }
                     when {
                         lastMsg == null -> ""
+                        lastMsg.isCallMessage -> ChatMessageUtils.sanitizeCallMessageText(lastMsg.text)
+                            .ifBlank { if (lastMsg.isMissedCall) "Missed ${lastMsg.callType} call" else "${lastMsg.callType.replaceFirstChar { it.uppercase() }} call" }
                         lastMsg.text.isNotBlank() -> lastMsg.text.trim()
                         lastMsg.attachments.isNotEmpty() -> {
                             val att = lastMsg.attachments.first()
@@ -609,16 +635,42 @@ fun ConversationItem(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (latestMessageText.isNotBlank()) {
-                        Text(
-                            text = latestMessageText,
-                            fontSize = 20.sp,
-                            color = if (conversation.unreadCount > 0) AppColors.textPrimary else AppColors.textSecondary,
-                            fontWeight = if (conversation.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
-                            fontFamily = InterFontFamily,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
+                        val isCallPreview = ChatMessageUtils.isCallPreviewText(latestMessageText)
+                        val isMissedPreview = ChatMessageUtils.isMissedCallPreviewText(latestMessageText)
+                        val isVideoPreview = latestMessageText.contains("video", ignoreCase = true)
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (isCallPreview) {
+                                Icon(
+                                    imageVector = when {
+                                        isMissedPreview && isVideoPreview -> Icons.Default.VideocamOff
+                                        isMissedPreview -> Icons.Default.PhoneMissed
+                                        isVideoPreview -> Icons.Default.Videocam
+                                        else -> Icons.Default.Call
+                                    },
+                                    contentDescription = null,
+                                    tint = if (isMissedPreview) Color(0xFFEF4444) else AppColors.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Text(
+                                text = latestMessageText,
+                                fontSize = 20.sp,
+                                color = when {
+                                    isMissedPreview -> Color(0xFFEF4444)
+                                    conversation.unreadCount > 0 -> AppColors.textPrimary
+                                    else -> AppColors.textSecondary
+                                },
+                                fontWeight = if (conversation.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+                                fontFamily = InterFontFamily,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
                     } else {
                         Spacer(modifier = Modifier.weight(1f))
                     }

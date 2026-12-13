@@ -60,6 +60,7 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.automirrored.filled.Send
 import com.unera.social.ui.components.DiscussionsSheetDialog
 import com.unera.social.ui.components.GalleryViewerDialog
+import com.unera.social.ui.components.SavePostButton
 import com.unera.social.ui.components.ShareBottomSheetDialog
 import com.unera.social.ui.components.ReactionsSheetDialog
 import com.unera.social.ui.navigation.DestinationType
@@ -115,7 +116,8 @@ fun GroupPost.toPost(group: Group? = null): Post {
         applicationValue = applicationValue,
         comments = comments,
         postType = "group_post",
-        createdAt = createdAt
+        createdAt = createdAt,
+        isSaved = isSaved
     )
 }
 
@@ -168,6 +170,8 @@ fun GroupsScreen(
     onProfileClick: (Long) -> Unit,
     uploadState: PostUploadState? = null,
     onDismissUpload: () -> Unit = {},
+    savedPostIds: Set<Long> = emptySet(),
+    onSavePost: ((GroupPost, Group?) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var activeGroupId by remember { mutableStateOf(initialGroupId) }
@@ -230,6 +234,8 @@ fun GroupsScreen(
             onProfileClick = onProfileClick,
             uploadState = uploadState,
             onDismissUpload = onDismissUpload,
+            savedPostIds = savedPostIds,
+            onSavePost = { gPost -> onSavePost?.invoke(gPost, activeGroup) },
             modifier = modifier
         )
     } else {
@@ -832,6 +838,8 @@ fun GroupDetailScreen(
     onProfileClick: (Long) -> Unit,
     uploadState: PostUploadState? = null,
     onDismissUpload: () -> Unit = {},
+    savedPostIds: Set<Long> = emptySet(),
+    onSavePost: ((GroupPost) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var selectedTab by remember { mutableStateOf(GroupDetailTab.DISCUSSION) }
@@ -1172,26 +1180,29 @@ fun GroupDetailScreen(
                 }
 
                 items(allPosts, key = { it.id }) { post ->
+                    val isPostSaved = post.isSaved || savedPostIds.contains(post.id)
                     GroupPostCard(
                         post = post,
                         group = group,
                         currentUser = currentUser,
+                        isSaved = isPostSaved,
                         onLike = { onToggleLikePost(post.id, "like") },
                         onReact = { reaction -> onToggleLikePost(post.id, reaction) },
                         onComment = {
-                            val targetPost = post.toPost(group)
+                            val targetPost = post.toPost(group).copy(isSaved = isPostSaved)
                             navController?.launchInteractiveTransition(DestinationType.COMMENTS) {
                                 activeDiscussionPost = targetPost
                             } ?: run { activeDiscussionPost = targetPost }
                         },
                         onShare = {
-                            val targetPost = post.toPost(group)
+                            val targetPost = post.toPost(group).copy(isSaved = isPostSaved)
                             navController?.launchInteractiveTransition(DestinationType.OTHER) {
                                 activeSharePost = targetPost
                             } ?: run { activeSharePost = targetPost }
                         },
                         onSave = {
-                            Toast.makeText(context, "Post saved to your bookmarks", Toast.LENGTH_SHORT).show()
+                            onSavePost?.invoke(post)
+                                ?: Toast.makeText(context, "Post saved to your bookmarks", Toast.LENGTH_SHORT).show()
                         },
                         onDelete = if (isOwner || post.author.id == currentUser.id) { { onDeletePost(post.id) } } else null,
                         onProfileClick = onProfileClick,
@@ -1545,8 +1556,9 @@ fun GroupDetailScreen(
 
     // Discussions Modal (Full Comments Sheet matching web)
     activeDiscussionPost?.let { curPost ->
+        val liveSaved = curPost.isSaved || savedPostIds.contains(curPost.id)
         DiscussionsSheetDialog(
-            post = curPost,
+            post = curPost.copy(isSaved = liveSaved),
             currentUser = currentUser,
             onDismiss = { activeDiscussionPost = null },
             onAddComment = { commentText ->
@@ -1569,7 +1581,12 @@ fun GroupDetailScreen(
                     activeSharePost = curPost
                 } ?: run { activeSharePost = curPost }
             },
-            onSavePost = { },
+            onSavePost = {
+                val matchedGroupPost = allPosts.find { it.id == curPost.id }
+                if (matchedGroupPost != null) {
+                    onSavePost?.invoke(matchedGroupPost)
+                }
+            },
             onOpenGallery = { imgs, idx ->
                 navController?.launchInteractiveTransition(DestinationType.POST) {
                     activePostForGallery = curPost
@@ -1627,10 +1644,11 @@ fun GroupDetailScreen(
     // Fullscreen Gallery Modal
     activeGalleryState?.let { (imgs, idx) ->
         activePostForGallery?.let { curPost ->
+            val liveSaved = curPost.isSaved || savedPostIds.contains(curPost.id)
             GalleryViewerDialog(
                 images = imgs,
                 initialIndex = idx,
-                post = curPost,
+                post = curPost.copy(isSaved = liveSaved),
                 onDismiss = {
                     activeGalleryState = null
                     activePostForGallery = null
@@ -1644,7 +1662,12 @@ fun GroupDetailScreen(
                     activeGalleryState = null
                     activeSharePost = curPost
                 },
-                onSave = { }
+                onSave = {
+                    val matchedGroupPost = allPosts.find { it.id == curPost.id }
+                    if (matchedGroupPost != null) {
+                        onSavePost?.invoke(matchedGroupPost)
+                    }
+                }
             )
         }
     }
@@ -1667,6 +1690,7 @@ fun GroupPostCard(
     post: GroupPost,
     group: Group,
     currentUser: User,
+    isSaved: Boolean = post.isSaved,
     onLike: () -> Unit,
     onReact: (String) -> Unit = {},
     onComment: () -> Unit,
@@ -2116,14 +2140,12 @@ fun GroupPostCard(
                 }
 
                 // Save Post Button
-                IconButton(onClick = onSave) {
-                    Icon(
-                        imageVector = Icons.Outlined.BookmarkBorder,
-                        contentDescription = "Save",
-                        tint = AppColors.textSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                SavePostButton(
+                    isSaved = isSaved,
+                    onToggle = onSave,
+                    size = 20.dp,
+                    testTag = "save_group_post_btn_${post.id}"
+                )
             }
 
             // Comment Preview with Facebook-Style Compact Threaded Reply support

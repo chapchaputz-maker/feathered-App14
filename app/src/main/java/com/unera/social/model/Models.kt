@@ -80,7 +80,8 @@ data class GroupPost(
     val applicationValue: String? = null,
     val expiryDate: String? = null,
     val backgroundStyle: String? = null,
-    val comments: List<Comment> = emptyList()
+    val comments: List<Comment> = emptyList(),
+    val isSaved: Boolean = false
 )
 
 data class GroupInvite(
@@ -600,7 +601,8 @@ data class ChatAttachment(
     val mimeType: String = "",
     val filename: String = "Attachment",
     val sizeBytes: Long? = null,
-    val durationSeconds: Int? = null
+    val durationSeconds: Int? = null,
+    val localPath: String? = null
 )
 
 data class ChatMessage(

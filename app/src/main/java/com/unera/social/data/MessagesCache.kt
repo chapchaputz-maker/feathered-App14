@@ -77,6 +77,9 @@ object MessagesCache {
                             put("filename", att.filename)
                             put("size_bytes", att.sizeBytes)
                             put("duration_seconds", att.durationSeconds)
+                            if (!att.localPath.isNullOrBlank()) {
+                                put("local_path", att.localPath)
+                            }
                         })
                     }
                     put("attachments", atts)
@@ -103,13 +106,28 @@ object MessagesCache {
                 val otherName = obj.optString("other_name", "User")
                 val otherAvatar = obj.optString("other_profile_image_url", "").takeIf { it.isNotBlank() && it != "null" } ?: ""
                 val rawLastText = obj.optString("last_text_preview", "")
+                val cleanedLastText = if (
+                    rawLastText.contains("missed voice call", ignoreCase = true) ||
+                    rawLastText.contains("missed video call", ignoreCase = true) ||
+                    rawLastText.equals("📞 Voice call", ignoreCase = true) ||
+                    rawLastText.equals("🎥 Video call", ignoreCase = true)
+                ) {
+                    rawLastText.replace(Regex("[📞🎥📹📵❌]+\\s*"), "").trim()
+                } else rawLastText
                 val sanitizedLastText = if (
-                    rawLastText.equals("Started a conversation", ignoreCase = true) ||
-                    rawLastText.equals("Started conversation", ignoreCase = true) ||
-                    rawLastText.equals("null", ignoreCase = true)
-                ) "" else rawLastText
-                val lastText = sanitizedLastText.ifBlank {
-                    val cachedLast = getCachedMessages(context, userId, otherId).lastOrNull()
+                    cleanedLastText.equals("Started a conversation", ignoreCase = true) ||
+                    cleanedLastText.equals("Started conversation", ignoreCase = true) ||
+                    cleanedLastText.equals("null", ignoreCase = true)
+                ) "" else cleanedLastText
+                val cachedVisibleMsgs = getCachedMessages(context, userId, otherId)
+                    .filterNot { it.isCallMessage && it.isMissedCall && it.isMine }
+                val suppressCachedMissed = sanitizedLastText.contains("missed", ignoreCase = true) &&
+                    sanitizedLastText.contains("call", ignoreCase = true) &&
+                    getCachedMessages(context, userId, otherId).lastOrNull()?.let {
+                        it.isCallMessage && it.isMissedCall && it.isMine
+                    } == true
+                val lastText = (if (suppressCachedMissed) "" else sanitizedLastText).ifBlank {
+                    val cachedLast = cachedVisibleMsgs.lastOrNull()
                     when {
                         cachedLast == null -> ""
                         cachedLast.text.isNotBlank() -> cachedLast.text.trim()
@@ -252,17 +270,21 @@ object MessagesCache {
                             mimeType = a.optString("mime_type", ""),
                             filename = a.optString("filename", "Attachment"),
                             sizeBytes = a.optLong("size_bytes", 0L).takeIf { it > 0 },
-                            durationSeconds = a.optInt("duration_seconds", 0).takeIf { it > 0 }
+                            durationSeconds = a.optInt("duration_seconds", 0).takeIf { it > 0 },
+                            localPath = a.optString("local_path").takeIf { it.isNotBlank() && it != "null" }
                         )
                     )
                 }
             }
         }
 
-        val isCall = text.contains("Missed voice call") || text.contains("Missed video call") ||
-                text.contains("Voice call") || text.contains("Video call")
+        val isCall = text.contains("Missed voice call", ignoreCase = true) ||
+            text.contains("Missed video call", ignoreCase = true) ||
+            text.contains("Voice call", ignoreCase = true) ||
+            text.contains("Video call", ignoreCase = true)
         val isMissed = text.contains("Missed", ignoreCase = true)
         val callType = if (text.contains("video", ignoreCase = true)) "video" else "voice"
+        val displayText = if (isCall) text.replace(Regex("[📞🎥📹📵❌]+\\s*"), "").trim() else text
 
         val isMine = senderId == currentUserId
 
@@ -271,7 +293,7 @@ object MessagesCache {
             rawId = id,
             senderId = senderId,
             recipientId = recipientId,
-            text = text,
+            text = displayText,
             timestamp = formatTimeAgo(createdAt),
             isMine = isMine,
             isSeen = readAt != null,

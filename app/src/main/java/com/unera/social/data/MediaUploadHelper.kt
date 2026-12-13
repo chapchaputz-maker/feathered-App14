@@ -616,14 +616,32 @@ object MediaUploadHelper {
         authToken: String? = null,
         userId: Long = 0L
     ): JSONObject? = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
         try {
             val boundary = "==FeatheredSingle-${UUID.randomUUID()}=="
             val urlString = "$BASE_URL/api/upload"
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 30000
-                readTimeout = 30000
+                doInput = true
+                useCaches = false
+                connectTimeout = 60_000
+                readTimeout = 180_000
+                setFixedLengthStreamingMode(
+                    ("--$boundary\r\n" +
+                        "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
+                        "Content-Type: $mimeType\r\n\r\n").toByteArray(Charsets.UTF_8).size.toLong() +
+                        fileBytes.size.toLong() +
+                        ("\r\n--$boundary\r\n" +
+                            "Content-Disposition: form-data; name=\"filename\"\r\n\r\n$fileName\r\n" +
+                            "--$boundary\r\n" +
+                            "Content-Disposition: form-data; name=\"type\"\r\n\r\n$mimeType\r\n" +
+                            "--$boundary\r\n" +
+                            "Content-Disposition: form-data; name=\"folder\"\r\n\r\n$folder\r\n" +
+                            "--$boundary\r\n" +
+                            "Content-Disposition: form-data; name=\"timestamp\"\r\n\r\n${System.currentTimeMillis()}\r\n" +
+                            "--$boundary--\r\n").toByteArray(Charsets.UTF_8).size.toLong()
+                )
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("User-Agent", USER_AGENT)
@@ -634,39 +652,27 @@ object MediaUploadHelper {
                     setRequestProperty("x-user-id", userId.toString())
                 }
             }
+            val nowTs = System.currentTimeMillis().toString()
+            val headerBytes = ("--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
+                "Content-Type: $mimeType\r\n\r\n").toByteArray(Charsets.UTF_8)
+            val tailBytes = ("\r\n--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"filename\"\r\n\r\n$fileName\r\n" +
+                "--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"type\"\r\n\r\n$mimeType\r\n" +
+                "--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"folder\"\r\n\r\n$folder\r\n" +
+                "--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"timestamp\"\r\n\r\n$nowTs\r\n" +
+                "--$boundary--\r\n").toByteArray(Charsets.UTF_8)
+            conn.setFixedLengthStreamingMode(headerBytes.size.toLong() + fileBytes.size.toLong() + tailBytes.size.toLong())
 
-            val dos = DataOutputStream(conn.outputStream)
-
-            // file
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n")
-            dos.writeBytes("Content-Type: $mimeType\r\n\r\n")
-            dos.write(fileBytes)
-            dos.writeBytes("\r\n")
-
-            // filename
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"filename\"\r\n\r\n")
-            dos.writeBytes("$fileName\r\n")
-
-            // type
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"type\"\r\n\r\n")
-            dos.writeBytes("$mimeType\r\n")
-
-            // folder
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"folder\"\r\n\r\n")
-            dos.writeBytes("$folder\r\n")
-
-            // timestamp
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"timestamp\"\r\n\r\n")
-            dos.writeBytes("${System.currentTimeMillis()}\r\n")
-
-            dos.writeBytes("--$boundary--\r\n")
-            dos.flush()
-            dos.close()
+            BufferedOutputStream(conn.outputStream, 65536).use { out ->
+                out.write(headerBytes)
+                out.write(fileBytes)
+                out.write(tailBytes)
+                out.flush()
+            }
 
             if (conn.responseCode in 200..299) {
                 val text = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }.trim()
@@ -674,9 +680,12 @@ object MediaUploadHelper {
                     return@withContext JSONObject(text)
                 }
             }
-            conn.disconnect()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             e.printStackTrace()
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
         null
     }
@@ -979,7 +988,7 @@ object MediaUploadHelper {
     ): String? = withContext(Dispatchers.IO) {
         if (!file.exists() || file.length() <= 0L) return@withContext null
         val fileSize = file.length()
-        val maxAttempts = 2
+        val maxAttempts = 3
 
         for (attempt in 1..maxAttempts) {
             currentCoroutineContext().ensureActive()
@@ -1003,7 +1012,7 @@ object MediaUploadHelper {
                     doInput = true
                     useCaches = false
                     connectTimeout = 120_000
-                    readTimeout = 900_000
+                    readTimeout = 1_800_000
                     if (totalLength > 0L) {
                         setFixedLengthStreamingMode(totalLength)
                     } else {
@@ -1606,7 +1615,7 @@ object MediaUploadHelper {
         val appContext = context.applicationContext
         val fileSize = resolveUriFileSize(appContext, uri)
         val mimeType = try { appContext.contentResolver.getType(uri) } catch (_: Exception) { null } ?: "video/mp4"
-        val maxAttempts = 2
+        val maxAttempts = 3
 
         for (attempt in 1..maxAttempts) {
             currentCoroutineContext().ensureActive()
@@ -1629,7 +1638,7 @@ object MediaUploadHelper {
                     doInput = true
                     useCaches = false
                     connectTimeout = 120_000
-                    readTimeout = 900_000
+                    readTimeout = 1_800_000
                     if (totalLength > 0L) {
                         setFixedLengthStreamingMode(totalLength)
                     } else {
@@ -1738,7 +1747,7 @@ object MediaUploadHelper {
         try {
             context.contentResolver.openInputStream(uri)?.use { inStream ->
                 FileOutputStream(sourceTempFile).use { outStream ->
-                    inStream.copyTo(outStream)
+                    inStream.copyTo(outStream, 65536)
                 }
             }
         } catch (e: Exception) {
